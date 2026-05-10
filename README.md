@@ -531,3 +531,23 @@ python -m pytest tests/ -v        # 124 tests, zero network calls
 ```bash
 python examples/companion_demo.py
 ```
+
+## Contributing
+
+Contributions are welcome! Whether it's bug reports, feature requests, documentation improvements, or code submissions, please feel free to:
+
+1. Fork the repository
+2. Create a feature branch (`git checkout -b feature/your-feature-name`)
+3. Commit your changes (`git commit -m 'Add your feature'`)
+4. Push to the branch (`git push origin feature/your-feature-name`)
+5. Open a Pull Request
+
+Please ensure:
+- Code follows the existing style and conventions
+- All tests pass (`pytest tests/ -v`)
+- New features include tests
+- Documentation is updated as needed
+
+## License
+
+This project is licensed under the MIT License — see the [LICENSE](LICENSE) file for details.
