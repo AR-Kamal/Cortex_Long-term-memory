@@ -1,0 +1,360 @@
+"""
+Relationship Tracking — The Social Web
+
+An entertainment AI companion hears about people constantly:
+  "My friend Sarah loves horror movies"
+  "Tell Bob I said hi"
+  "My sister just graduated"
+  "I was talking to Jake about this"
+
+This layer extracts and tracks the people users mention, their
+relationships, and facts about those people. It builds a social
+graph around each user.
+
+This enables:
+- "Who's Sarah?" → "Your friend who loves horror movies"
+- "What do you know about my family?" → sister, mom, dad facts
+- Cross-referencing: "Sarah mentioned something about..." → finds it
+
+Storage: Relationships are stored as SEMANTIC memories with special
+metadata, using the existing keyword and embedding infrastructure.
+"""
+
+from __future__ import annotations
+
+import re
+import time
+
+from ..types import Memory, MemoryType
+from ..protocols import Embedder, StorageBackend
+from ..utils.text import extract_keywords
+
+
+_RELATIONSHIP_TAG = "__relationship__"
+
+# Words that should never be captured as person/pet names
+_NON_NAMES = frozenset({
+    "is", "was", "are", "were", "named", "called", "the", "a", "an",
+    "in", "at", "on", "to", "and", "or", "but", "not", "very",
+    "really", "also", "just", "has", "had", "have", "been", "being",
+})
+
+# Patterns to extract "my X named Y" or "my friend Sarah"
+# Each name capture requires 2+ letters and is validated against _NON_NAMES.
+_RELATIONSHIP_PATTERNS = [
+    # "my [relation] [Name]" (direct), "my [relation] named [Name]", "my [relation], [Name]"
+    # Partner
+    (re.compile(
+        r"\bmy\s+(wife|husband|partner|girlfriend|boyfriend|fianc[eé]+)"
+        r"(?:(?:\s+is)?\s+(?:named|called)|,)?\s+([A-Z][a-z]{2,})", re.I),
+     "partner"),
+    # Family
+    (re.compile(
+        r"\bmy\s+(mom|mother|dad|father|sister|brother|son|daughter|"
+        r"grandma|grandmother|grandpa|grandfather|aunt|uncle|cousin|niece|nephew)"
+        r"(?:(?:\s+is)?\s+(?:named|called)|,)?\s+([A-Z][a-z]{2,})", re.I),
+     "family"),
+    # Friends
+    (re.compile(
+        r"\bmy\s+(?:best\s+)?(friend|buddy|pal|mate)"
+        r"(?:(?:\s+is)?\s+(?:named|called)|,)?\s+([A-Z][a-z]{2,})", re.I),
+     "friend"),
+    # Professional
+    (re.compile(
+        r"\bmy\s+(boss|coworker|colleague|manager|teacher|professor|mentor)"
+        r"(?:(?:\s+is)?\s+(?:named|called)|,)?\s+([A-Z][a-z]{2,})", re.I),
+     "professional"),
+    # Pets
+    (re.compile(
+        r"\bmy\s+(dog|cat|pet|bird|fish|hamster|rabbit)"
+        r"(?:'s name is|(?:\s+is)?\s+(?:named|called)|,)?\s+([A-Z][a-z]{2,})", re.I),
+     "pet"),
+    # "[Name] is my [relation]"
+    (re.compile(
+        r"\b([A-Z][a-z]{2,})\s+is\s+my\s+(wife|husband|partner|girlfriend|boyfriend|"
+        r"friend|sister|brother|mom|dad|mother|father|son|daughter|boss|coworker|"
+        r"dog|cat|pet)\b", re.I),
+     None),  # category derived from match
+]
+
+
+class RelationshipTracker:
+    """Extracts and tracks people mentioned by users.
+
+    Relationships are stored as SEMANTIC memories with metadata:
+    - person_name: The name of the person
+    - relationship: How they relate to the user (friend, sister, etc.)
+    - category: family, friend, professional, pet
+    - facts: List of things known about this person
+    """
+
+    def __init__(self, storage: StorageBackend, embedder: Embedder) -> None:
+        self.storage = storage
+        self.embedder = embedder
+
+    def extract_and_store(
+        self, content: str, user_id: str = "default",
+    ) -> list[Memory]:
+        """Scan a message for relationship mentions and store them.
+
+        Called automatically during message ingestion.
+        Returns list of new/updated relationship memories.
+        """
+        stored = []
+
+        for pattern, default_category in _RELATIONSHIP_PATTERNS:
+            for match in pattern.finditer(content):
+                groups = match.groups()
+                if len(groups) == 2:
+                    relation, name = groups
+                else:
+                    continue
+
+                # For "Name is my relation" pattern, swap order
+                category = default_category
+                if category is None:
+                    name, relation = groups
+                    category = self._categorize_relation(relation)
+
+                name = name.strip()
+                relation = relation.strip().lower()
+
+                # Validate: skip if "name" is actually a common word
+                if name.lower() in _NON_NAMES or len(name) < 3:
+                    continue
+
+                category = category or self._categorize_relation(relation)
+
+                mem = self._store_relationship(
+                    person_name=name,
+                    relationship=relation,
+                    category=category,
+                    context=content,
+                    user_id=user_id,
+                )
+                if mem:
+                    stored.append(mem)
+
+        return stored
+
+    def get_person(
+        self, person_name: str, user_id: str = "default",
+    ) -> dict | None:
+        """Get everything known about a person.
+
+        Returns {name, relationship, category, facts, first_mentioned}.
+        """
+        results = self.storage.search_by_keywords(
+            [_RELATIONSHIP_TAG, person_name.lower()],
+            user_id=user_id, limit=10,
+        )
+        for mem, _score in results:
+            if (mem.metadata.get("relationship_entry")
+                    and mem.metadata.get("person_name", "").lower() == person_name.lower()):
+                return {
+                    "name": mem.metadata["person_name"],
+                    "relationship": mem.metadata.get("relationship", ""),
+                    "category": mem.metadata.get("rel_category", ""),
+                    "facts": mem.metadata.get("person_facts", []),
+                    "first_mentioned": mem.created_at,
+                    "last_mentioned": mem.metadata.get("last_mentioned", mem.created_at),
+                    "mention_count": mem.metadata.get("mention_count", 1),
+                    "memory_id": mem.id,
+                }
+        return None
+
+    def get_all_people(self, user_id: str = "default") -> list[dict]:
+        """Get all known people for a user."""
+        results = self.storage.search_by_keywords(
+            [_RELATIONSHIP_TAG], user_id=user_id, limit=200,
+        )
+        people = []
+        for mem, _score in results:
+            if mem.metadata.get("relationship_entry"):
+                people.append({
+                    "name": mem.metadata.get("person_name", ""),
+                    "relationship": mem.metadata.get("relationship", ""),
+                    "category": mem.metadata.get("rel_category", ""),
+                    "facts": mem.metadata.get("person_facts", []),
+                    "last_mentioned": mem.metadata.get("last_mentioned", mem.created_at),
+                    "mention_count": mem.metadata.get("mention_count", 1),
+                })
+        return people
+
+    def get_people_by_category(
+        self, category: str, user_id: str = "default",
+    ) -> list[dict]:
+        """Get people in a relationship category (family, friend, etc.)."""
+        all_people = self.get_all_people(user_id)
+        return [p for p in all_people if p["category"] == category]
+
+    def get_stale_relationships(
+        self, days: float = 90, user_id: str = "default",
+    ) -> list[dict]:
+        """Get people the user hasn't mentioned in a while.
+
+        Useful for the AI to notice: "You haven't mentioned Sarah
+        in a few months — how's she doing?"
+
+        Returns list of person dicts sorted by staleness (most stale first).
+        """
+        cutoff = time.time() - (days * 86400)
+        all_people = self.get_all_people(user_id)
+        stale = []
+        for person in all_people:
+            last = person.get("last_mentioned", 0)
+            if last < cutoff:
+                days_ago = (time.time() - last) / 86400
+                person["days_since_mentioned"] = round(days_ago, 1)
+                stale.append(person)
+        stale.sort(key=lambda p: p.get("last_mentioned", 0))
+        return stale
+
+    def add_fact_about_person(
+        self, person_name: str, fact: str, user_id: str = "default",
+    ) -> bool:
+        """Add a fact about a known person.
+
+        "Sarah loves horror movies" → adds to Sarah's facts list.
+        """
+        results = self.storage.search_by_keywords(
+            [_RELATIONSHIP_TAG, person_name.lower()],
+            user_id=user_id, limit=10,
+        )
+        for mem, _score in results:
+            if (mem.metadata.get("relationship_entry")
+                    and mem.metadata.get("person_name", "").lower() == person_name.lower()):
+                facts = mem.metadata.get("person_facts", [])
+                if fact not in facts:
+                    facts.append(fact)
+                    mem.metadata["person_facts"] = facts
+                    # Update content to include the new fact for search
+                    mem.content = self._build_content(mem.metadata)
+                    mem.embedding = self.embedder.embed(mem.content)
+                    self.storage.update_memory(mem)
+                return True
+        return False
+
+    def search_people(
+        self, query: str, user_id: str = "default", limit: int = 5,
+    ) -> list[tuple[dict, float]]:
+        """Search relationship memories by semantic similarity."""
+        query_emb = self.embedder.embed(query)
+        results = self.storage.search_by_keywords(
+            [_RELATIONSHIP_TAG], user_id=user_id, limit=50,
+        )
+        scored = []
+        for mem, _kw_score in results:
+            if mem.metadata.get("relationship_entry") and mem.embedding:
+                sim = self.embedder.similarity(query_emb, mem.embedding)
+                if sim > 0.2:
+                    person = {
+                        "name": mem.metadata.get("person_name", ""),
+                        "relationship": mem.metadata.get("relationship", ""),
+                        "category": mem.metadata.get("rel_category", ""),
+                        "facts": mem.metadata.get("person_facts", []),
+                    }
+                    scored.append((person, sim))
+        scored.sort(key=lambda x: x[1], reverse=True)
+        return scored[:limit]
+
+    # === Internal ===
+
+    def _store_relationship(
+        self,
+        person_name: str,
+        relationship: str,
+        category: str,
+        context: str,
+        user_id: str,
+    ) -> Memory | None:
+        """Store or update a relationship entry."""
+        # Check if we already know this person
+        existing = self.get_person(person_name, user_id)
+        if existing:
+            # Already know them — update staleness and add fact if novel
+            mem = self.storage.get_memory(existing["memory_id"])
+            if mem:
+                mem.metadata["last_mentioned"] = time.time()
+                mem.metadata["mention_count"] = mem.metadata.get("mention_count", 1) + 1
+                fact = self._extract_fact_from_context(context, person_name)
+                if fact:
+                    facts = mem.metadata.get("person_facts", [])
+                    if fact not in facts:
+                        facts.append(fact)
+                        mem.metadata["person_facts"] = facts
+                        mem.content = self._build_content(mem.metadata)
+                        mem.embedding = self.embedder.embed(mem.content)
+                self.storage.update_memory(mem)
+            return None
+
+        # New person — create relationship memory
+        content = f"User's {relationship}: {person_name}"
+        fact = self._extract_fact_from_context(context, person_name)
+        facts = [fact] if fact else []
+
+        metadata = {
+            "relationship_entry": True,
+            "person_name": person_name,
+            "relationship": relationship,
+            "rel_category": category,
+            "person_facts": facts,
+            "last_mentioned": time.time(),
+            "mention_count": 1,
+        }
+
+        full_content = self._build_content(metadata)
+        memory = Memory(
+            content=full_content,
+            summary=content,
+            memory_type=MemoryType.SEMANTIC,
+            user_id=user_id,
+            base_strength=0.8,
+            decay_rate=0.005,  # Very slow decay — people are important
+            embedding=self.embedder.embed(full_content),
+            tags={_RELATIONSHIP_TAG, category, person_name.lower(), relationship},
+            metadata=metadata,
+        )
+
+        keywords = [_RELATIONSHIP_TAG, person_name.lower(), relationship, category]
+        keywords.extend(extract_keywords(full_content, top_k=5))
+        self.storage.store_memory(memory, keywords=keywords)
+        return memory
+
+    def _build_content(self, metadata: dict) -> str:
+        """Build searchable content string from relationship metadata."""
+        name = metadata.get("person_name", "")
+        rel = metadata.get("relationship", "")
+        facts = metadata.get("person_facts", [])
+        parts = [f"User's {rel}: {name}"]
+        for fact in facts:
+            parts.append(f"  - {fact}")
+        return "\n".join(parts)
+
+    def _extract_fact_from_context(self, context: str, person_name: str) -> str:
+        """Try to extract a specific fact about a person from context."""
+        # Simple heuristic: take the sentence containing the name
+        sentences = re.split(r'[.!?]+', context)
+        for sentence in sentences:
+            if person_name.lower() in sentence.lower() and len(sentence.strip()) > 20:
+                return sentence.strip()
+        return ""
+
+    @staticmethod
+    def _categorize_relation(relation: str) -> str:
+        """Categorize a relationship type."""
+        relation = relation.lower()
+        family = {"mom", "mother", "dad", "father", "sister", "brother",
+                  "son", "daughter", "grandma", "grandmother", "grandpa",
+                  "grandfather", "aunt", "uncle", "cousin", "niece", "nephew",
+                  "wife", "husband"}
+        pets = {"dog", "cat", "pet", "bird", "fish", "hamster", "rabbit"}
+        professional = {"boss", "coworker", "colleague", "manager",
+                       "teacher", "professor", "mentor"}
+        if relation in family:
+            return "family"
+        if relation in pets:
+            return "pet"
+        if relation in professional:
+            return "professional"
+        return "friend"

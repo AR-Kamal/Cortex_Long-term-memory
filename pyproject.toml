@@ -1,0 +1,21 @@
+[build-system]
+requires = ["setuptools>=68.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "cortex-memory"
+version = "0.4.0"
+description = "Brain-inspired long-term memory system for AI companions"
+readme = "README.md"
+requires-python = ">=3.10"
+license = {text = "MIT"}
+
+# Zero required dependencies — pure Python + stdlib
+dependencies = []
+
+[project.optional-dependencies]
+transformers = ["sentence-transformers>=2.0"]
+fast = ["numpy>=1.20"]
+
+[tool.setuptools.packages.find]
+include = ["cortex*"]

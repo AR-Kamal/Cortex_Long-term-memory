@@ -1,0 +1,6 @@
+# Cortex Memory System
+# Zero external dependencies required — everything is pure Python + stdlib.
+#
+# The following are optional for enhanced functionality:
+# sentence-transformers   # For higher quality embeddings (optional)
+# numpy                   # For faster vector operations (optional)
