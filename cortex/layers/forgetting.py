@@ -25,9 +25,13 @@ from __future__ import annotations
 
 import time
 
-from ..types import Memory, MemoryType
+from ..types import Association, AssociationType, Memory, MemoryType
 from ..protocols import Embedder, StorageBackend
+from ..retrieval.vector_index import vector_search
 from ..utils.text import extract_keywords
+
+
+_VALID_FORGET_MODES = frozenset({"suppress", "delete"})
 
 
 class SelectiveForgetting:
@@ -99,10 +103,11 @@ class SelectiveForgetting:
         """
         matches = []
 
-        # 1. Find the relationship entry itself
+        # 1. Find the relationship entry itself (SEMANTIC memories)
         rel_results = self.storage.search_by_keywords(
             ["__relationship__", person_name.lower()],
             user_id=user_id, limit=50,
+            memory_type=MemoryType.SEMANTIC,
         )
         for mem, _score in rel_results:
             if mem.metadata.get("person_name", "").lower() == person_name.lower():
@@ -120,15 +125,26 @@ class SelectiveForgetting:
 
         # 3. Vector search for content about this person
         name_embedding = self.embedder.embed(person_name)
-        all_embeddings = self.storage.get_all_embeddings(
-            user_id=user_id, include_archived=True,
-        )
-        for mem_id, emb in all_embeddings:
-            if mem_id in seen_ids:
-                continue
-            sim = self.embedder.similarity(name_embedding, emb)
-            if sim > 0.4:
-                mem = self.storage.get_memory(mem_id)
+        try:
+            vec_results = self.storage.search_by_vector(
+                name_embedding, user_id=user_id, limit=200,
+                threshold=0.4, include_archived=True,
+            )
+        except AttributeError:
+            all_embeddings = self.storage.get_all_embeddings(
+                user_id=user_id, include_archived=True,
+            )
+            vec_results = []
+            for mid, emb in all_embeddings:
+                sim = self.embedder.similarity(name_embedding, emb)
+                if sim > 0.4:
+                    vec_results.append((mid, sim))
+
+        candidate_ids = [mid for mid, _ in vec_results if mid not in seen_ids]
+        if candidate_ids:
+            batch = self.storage.get_memories_batch(candidate_ids)
+            for mem_id in candidate_ids:
+                mem = batch.get(mem_id)
                 if mem and person_name.lower() in mem.content.lower():
                     matches.append(mem)
                     seen_ids.add(mem_id)
@@ -201,22 +217,36 @@ class SelectiveForgetting:
             include_archived=True,
         )
 
-        restored_ids = []
+        to_restore: list[Memory] = []
         for mem, _score in results:
             if (mem.metadata.get("forgotten")
                     and mem.metadata.get("forgotten_at", 0) > cutoff):
+                mem.base_strength = mem.metadata.pop("original_base_strength", 0.3)
+                mem.decay_rate = mem.metadata.pop("original_decay_rate", 0.05)
                 mem.metadata.pop("forgotten", None)
                 mem.metadata.pop("forgotten_at", None)
                 mem.metadata.pop("forgotten_reason", None)
-                mem.base_strength = 0.3  # Restore to a modest strength
-                mem.decay_rate = 0.05  # Restore normal decay
-                self.storage.update_memory(mem)
-                self.storage.unarchive_memories([mem.id])
-                restored_ids.append(mem.id)
+                to_restore.append(mem)
+
+        if to_restore:
+            self.storage.update_memories_batch(to_restore)
+            self.storage.unarchive_memories([m.id for m in to_restore])
+
+            # Re-link co-restored memories that share a forget reason
+            if len(to_restore) >= 2:
+                new_assocs = []
+                for i in range(len(to_restore) - 1):
+                    new_assocs.append(Association(
+                        source_id=to_restore[i].id,
+                        target_id=to_restore[i + 1].id,
+                        association_type=AssociationType.THEMATIC,
+                        strength=0.3,
+                    ))
+                self.storage.store_associations_batch(new_assocs)
 
         return {
-            "restored_count": len(restored_ids),
-            "memory_ids": restored_ids,
+            "restored_count": len(to_restore),
+            "memory_ids": [m.id for m in to_restore],
         }
 
     def preview_forget(
@@ -263,7 +293,6 @@ class SelectiveForgetting:
         """Find memories matching a topic by both vector and keyword search."""
         matches: dict[str, Memory] = {}
 
-        # Keyword search
         if keywords:
             kw_results = self.storage.search_by_keywords(
                 list(keywords), user_id=user_id, limit=100,
@@ -273,16 +302,26 @@ class SelectiveForgetting:
                 if score > 0.3:
                     matches[mem.id] = mem
 
-        # Vector search
-        all_embeddings = self.storage.get_all_embeddings(
-            user_id=user_id, include_archived=True,
-        )
-        for mem_id, emb in all_embeddings:
-            if mem_id in matches:
-                continue
-            sim = self.embedder.similarity(embedding, emb)
-            if sim > similarity_threshold:
-                mem = self.storage.get_memory(mem_id)
+        try:
+            vec_results = self.storage.search_by_vector(
+                embedding, user_id=user_id, limit=200,
+                threshold=similarity_threshold, include_archived=True,
+            )
+        except AttributeError:
+            all_embeddings = self.storage.get_all_embeddings(
+                user_id=user_id, include_archived=True,
+            )
+            vec_results = []
+            for mid, emb in all_embeddings:
+                sim = self.embedder.similarity(embedding, emb)
+                if sim > similarity_threshold:
+                    vec_results.append((mid, sim))
+
+        candidate_ids = [mid for mid, _ in vec_results if mid not in matches]
+        if candidate_ids:
+            batch = self.storage.get_memories_batch(candidate_ids)
+            for mem_id in candidate_ids:
+                mem = batch.get(mem_id)
                 if mem and mem.user_id == user_id:
                     matches[mem_id] = mem
 
@@ -296,28 +335,37 @@ class SelectiveForgetting:
         reason: str,
     ) -> dict:
         """Apply forgetting to a list of memories."""
-        affected_ids = []
+        if mode not in _VALID_FORGET_MODES:
+            raise ValueError(
+                f"mode must be 'suppress' or 'delete', got {mode!r}"
+            )
+        to_delete: list[str] = []
+        to_suppress: list[Memory] = []
 
         for mem in memories:
             if mem.user_id != user_id:
                 continue
 
             if mode == "delete":
-                self.storage.delete_memory(mem.id)
-                affected_ids.append(mem.id)
+                to_delete.append(mem.id)
             else:
-                # Suppress: mark as forgotten but keep on disk
                 mem.metadata["forgotten"] = True
                 mem.metadata["forgotten_at"] = time.time()
                 mem.metadata["forgotten_reason"] = reason
+                mem.metadata["original_base_strength"] = mem.base_strength
+                mem.metadata["original_decay_rate"] = mem.decay_rate
                 mem.tags.add("__forgotten__")
-                # Zero out strength so it never surfaces in retrieval
                 mem.base_strength = 0.0
-                mem.decay_rate = 1.0  # Rapid decay
-                self.storage.update_memory(mem)
-                # Also archive it
-                self.storage.archive_memories([mem.id])
-                affected_ids.append(mem.id)
+                mem.decay_rate = 1.0
+                to_suppress.append(mem)
+
+        if to_delete:
+            self.storage.delete_memories_batch(to_delete)
+        if to_suppress:
+            self.storage.update_memories_batch(to_suppress)
+            self.storage.archive_memories([m.id for m in to_suppress])
+
+        affected_ids = to_delete + [m.id for m in to_suppress]
 
         return {
             "affected_count": len(affected_ids),

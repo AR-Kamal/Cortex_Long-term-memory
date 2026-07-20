@@ -63,6 +63,31 @@ class Embedder(Protocol):
 
 
 @runtime_checkable
+class LLMProvider(Protocol):
+    """Interface for LLM text generation.
+
+    Implement this to plug in any LLM (OpenAI, Anthropic, local models)
+    for higher-quality memory consolidation. The consolidator sends a
+    prompt describing a cluster of memories and expects structured facts
+    back.
+
+    Usage:
+        class MyLLM:
+            def complete(self, prompt: str) -> str:
+                return openai.chat.completions.create(
+                    model="gpt-4o-mini",
+                    messages=[{"role": "user", "content": prompt}],
+                ).choices[0].message.content
+
+        engine = CortexEngine(config, llm=MyLLM())
+    """
+
+    def complete(self, prompt: str) -> str:
+        """Send a prompt and return the completion text."""
+        ...
+
+
+@runtime_checkable
 class StorageBackend(Protocol):
     """Interface for memory storage.
 
@@ -81,9 +106,17 @@ class StorageBackend(Protocol):
 
     def get_memory(self, memory_id: str) -> Memory | None: ...
 
+    def get_memories_batch(
+        self, memory_ids: list[str],
+    ) -> dict[str, Memory]: ...
+
     def update_memory(self, memory: Memory) -> None: ...
 
+    def update_memories_batch(self, memories: list[Memory]) -> None: ...
+
     def delete_memory(self, memory_id: str) -> None: ...
+
+    def delete_memories_batch(self, memory_ids: list[str]) -> int: ...
 
     # --- Memory Queries ---
 
@@ -94,17 +127,23 @@ class StorageBackend(Protocol):
 
     def get_recent_memories(
         self, user_id: str = "default", limit: int = 20,
+        session_id: str | None = None, include_archived: bool = False,
     ) -> list[Memory]: ...
 
     def search_by_keywords(
         self, keywords: list[str], user_id: str = "default", limit: int = 20,
-    ) -> list[Memory]: ...
+        include_archived: bool = False,
+        memory_type: MemoryType | None = None,
+    ) -> list[tuple[Memory, float]]: ...
 
     def get_all_embeddings(
-        self, user_id: str = "default",
-    ) -> dict[str, list[float]]: ...
+        self, user_id: str = "default", memory_type: MemoryType | None = None,
+        include_archived: bool = False,
+    ) -> list[tuple[str, list[float]]]: ...
 
-    def count_memories(self, user_id: str = "default") -> dict[str, int]: ...
+    def count_memories(
+        self, user_id: str = "default", include_archived: bool = False,
+    ) -> dict[str, int]: ...
 
     def count_total(
         self, user_id: str = "default", include_archived: bool = False,
@@ -114,7 +153,7 @@ class StorageBackend(Protocol):
         self, user_id: str = "default",
         start_time: float | None = None,
         end_time: float | None = None,
-        limit: int = 20,
+        limit: int = 50, include_archived: bool = False,
     ) -> list[Memory]: ...
 
     # --- Sessions ---
@@ -131,6 +170,8 @@ class StorageBackend(Protocol):
 
     def store_association(self, assoc: Association) -> None: ...
 
+    def store_associations_batch(self, assocs: list[Association]) -> None: ...
+
     def get_associations(self, memory_id: str) -> list[Association]: ...
 
     def get_associations_batch(
@@ -143,17 +184,44 @@ class StorageBackend(Protocol):
 
     def delete_association(self, assoc_id: str) -> None: ...
 
+    def delete_associations_batch(
+        self, assoc_ids: list[str],
+    ) -> int: ...
+
     def delete_weak_associations(
         self, min_strength: float = 0.05,
+        user_id: str | None = None,
     ) -> int: ...
+
+    def get_all_associations_for_user(
+        self, user_id: str = "default",
+    ) -> list[Association]: ...
+
+    def update_associations_batch(
+        self, associations: list[Association],
+    ) -> None: ...
+
+    def refresh_memory_keywords(
+        self, memory_id: str, keywords: list[str],
+    ) -> None: ...
 
     # --- Maintenance ---
 
-    def prune_dead_memories(self, min_strength: float = 0.01) -> int: ...
+    def prune_dead_memories(
+        self, min_strength: float = 0.01, user_id: str | None = None,
+    ) -> int: ...
 
     def save_embedder_state(self, state: dict[str, Any]) -> None: ...
 
     def load_embedder_state(self) -> dict[str, Any] | None: ...
+
+    def save_component_state(
+        self, component: str, state: dict[str, Any],
+    ) -> None: ...
+
+    def load_component_state(
+        self, component: str,
+    ) -> dict[str, Any] | None: ...
 
     # --- Archival ---
 

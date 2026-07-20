@@ -46,6 +46,8 @@ _PRIVACY_LEVELS = {
     NS_PUBLIC: 0,    # Least restricted
 }
 
+_VALID_PRIVACY_MODES = frozenset({NS_PUBLIC, NS_PRIVATE, NS_REAL})
+
 
 class ContextNamespace:
     """Manages memory namespaces for context separation.
@@ -97,6 +99,11 @@ class ContextNamespace:
         In "public" mode, private memories are hidden.
         In "private" mode, everything is accessible.
         """
+        if mode not in _VALID_PRIVACY_MODES:
+            raise ValueError(
+                f"privacy mode must be one of {sorted(_VALID_PRIVACY_MODES)}, "
+                f"got {mode!r}"
+            )
         self._privacy_mode = mode
 
     def tag_memory(self, memory: Memory) -> None:
@@ -148,9 +155,9 @@ class ContextNamespace:
                 # Same namespace or untagged (global) memory
                 filtered.append(item)
             elif cross_namespace:
-                # Different namespace but cross-namespace enabled
-                # Copy metadata to avoid mutating the original Memory object
-                mem.metadata = {**mem.metadata, "cross_namespace": True, "source_namespace": mem_ns}
+                # Different namespace but cross-namespace enabled.
+                # Don't mutate mem.metadata — callers can derive
+                # cross-namespace status via get_namespace_summary().
                 filtered.append(item)
             # else: different namespace, skip
 

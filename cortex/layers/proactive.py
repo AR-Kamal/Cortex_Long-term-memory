@@ -29,6 +29,7 @@ from typing import TYPE_CHECKING
 
 from ..types import EmotionalState, Memory, MemoryType
 from ..protocols import Embedder, StorageBackend
+from ..retrieval.vector_index import vector_search
 from ..utils.text import extract_keywords
 
 if TYPE_CHECKING:
@@ -63,7 +64,8 @@ class ProactiveMemory:
         self.storage = storage
         self.embedder = embedder
         self.relationships = relationship_tracker
-        self._recently_surfaced: dict[str, float] = {}  # memory_id → timestamp
+        self._recently_surfaced: dict[str, float] = {}
+        self._load_cooldowns()
 
     def suggest(
         self,
@@ -95,32 +97,32 @@ class ProactiveMemory:
         mood_caution = mood_trend in ("declining", "volatile")
         self._clean_cooldowns()
 
-        content_embedding = self.embedder.embed(current_content)
         content_keywords = set(extract_keywords(current_content, top_k=15))
 
-        # Gather candidate memories from different angles
         candidates: dict[str, dict] = {}
 
-        # 1. Vector similarity search — find memories in the "sweet spot"
-        #    (related but not redundant)
-        all_embeddings = self.storage.get_all_embeddings(user_id=user_id)
-        for mem_id, emb in all_embeddings:
-            sim = self.embedder.similarity(content_embedding, emb)
-            if _MIN_RELEVANCE <= sim < _MAX_RELEVANCE:
-                if mem_id not in self._recently_surfaced:
-                    candidates[mem_id] = {
-                        "relevance": sim,
-                        "reasons": [],
-                        "bonus": 0.0,
-                    }
+        all_scores = vector_search(
+            self.storage, self.embedder, current_content,
+            user_id=user_id, limit=200, threshold=_MIN_RELEVANCE,
+        )
+        for mem_id, sim in all_scores.items():
+            if sim < _MAX_RELEVANCE and mem_id not in self._recently_surfaced:
+                candidates[mem_id] = {
+                    "relevance": sim,
+                    "reasons": [],
+                    "bonus": 0.0,
+                }
 
         if not candidates:
             return []
 
-        # 2. Score each candidate on multiple signals
+        # 2. Batch-fetch all candidate memories in one query
+        memories_batch = self.storage.get_memories_batch(list(candidates.keys()))
+
+        # 3. Score each candidate on multiple signals
         suggestions = []
         for mem_id, info in candidates.items():
-            mem = self.storage.get_memory(mem_id)
+            mem = memories_batch.get(mem_id)
             if not mem or mem.user_id != user_id:
                 continue
 
@@ -162,7 +164,7 @@ class ProactiveMemory:
                     reasons.append("matches current mood")
 
             # Keyword overlap bonus (but not too much — we want lateral, not direct)
-            mem_keywords = set(extract_keywords(mem.content, top_k=10))
+            mem_keywords = mem.tags
             overlap = len(content_keywords & mem_keywords)
             if 1 <= overlap <= 3:
                 score += 0.1 * overlap
@@ -207,6 +209,8 @@ class ProactiveMemory:
         # Mark these as recently surfaced
         for s in top:
             self._recently_surfaced[s["memory"].id] = time.time()
+        if top:
+            self._save_cooldowns()
 
         return top
 
@@ -215,6 +219,7 @@ class ProactiveMemory:
         user_id: str = "default",
         limit: int = 3,
         min_absence_hours: float = 24,
+        mood_trend: str | None = None,
     ) -> list[dict]:
         """Suggest memories for a user who hasn't been seen in a while.
 
@@ -246,9 +251,18 @@ class ProactiveMemory:
                 session_id=sid, user_id=user_id,
             )
 
+            mood_caution = mood_trend in ("declining", "volatile")
+
             for mem in memories:
                 score = 0.0
                 reasons = []
+
+                # Skip negative/sensitive content when mood is declining
+                if mood_caution:
+                    if mem.emotion.valence < -0.2 and mem.emotion.intensity() > 0.3:
+                        continue
+                    if mem.metadata.get("sensitive"):
+                        continue
 
                 # Life events are great follow-ups ("How did the interview go?")
                 importance_signals = mem.metadata.get("importance_signals", [])
@@ -265,7 +279,10 @@ class ProactiveMemory:
 
                 # Emotional memories
                 if mem.emotion.intensity() > 0.4:
-                    score += 0.3
+                    emo_bonus = 0.3
+                    if mood_caution:
+                        emo_bonus *= 0.3
+                    score += emo_bonus
                     reasons.append("emotionally significant moment")
 
                 # Relationship mentions
@@ -332,7 +349,7 @@ class ProactiveMemory:
         return f"[Proactive recall: {content} — {reason}]"
 
     def _clean_cooldowns(self) -> None:
-        """Remove expired cooldown entries."""
+        """Remove expired cooldown entries and enforce a hard cap."""
         now = time.time()
         expired = [
             mid for mid, ts in self._recently_surfaced.items()
@@ -340,3 +357,24 @@ class ProactiveMemory:
         ]
         for mid in expired:
             del self._recently_surfaced[mid]
+
+        if len(self._recently_surfaced) > 1000:
+            by_time = sorted(self._recently_surfaced.items(), key=lambda kv: kv[1])
+            for mid, _ in by_time[:len(self._recently_surfaced) - 500]:
+                del self._recently_surfaced[mid]
+
+    def _save_cooldowns(self) -> None:
+        """Persist cooldown state so it survives engine restarts."""
+        self.storage.save_component_state(
+            "proactive_cooldowns", self._recently_surfaced,
+        )
+
+    def _load_cooldowns(self) -> None:
+        """Restore cooldown state from storage."""
+        state = self.storage.load_component_state("proactive_cooldowns")
+        if state:
+            now = time.time()
+            self._recently_surfaced = {
+                mid: ts for mid, ts in state.items()
+                if now - ts <= _COOLDOWN_SECONDS
+            }

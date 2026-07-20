@@ -87,7 +87,7 @@ _PREFERENCE_PATTERNS = [
 
 _NOISE_PATTERNS = [
     re.compile(r"^(?:lol|lmao|haha|hehe|xd|gg|pog|kek|omg|bruh|rip|oof|nice|cool|wow|ok|yes|no|hi|hey|hello|bye|sup|yo|damn|true|based|cap|nah|yep|yea|yeah|nope|idk|idc|tbh|ngl|fr|smh|fml|w|l|f)\s*$", re.I),
-    re.compile(r"^.{1,4}$"),  # Very short messages (emotes, single words)
+    re.compile(r"^[^a-zA-Z0-9]{1,4}$"),  # Pure punctuation/emotes (not real words)
 ]
 
 # Specificity signals: dates, numbers, proper nouns boost importance

@@ -10,6 +10,7 @@ from __future__ import annotations
 import re
 import math
 from collections import Counter
+from typing import Callable
 
 
 # Common English stop words (kept small for speed)
@@ -59,10 +60,14 @@ def char_ngrams(text: str, min_n: int = 2, max_n: int = 4) -> list[str]:
     return grams
 
 
-def extract_keywords(text: str, top_k: int = 10) -> list[str]:
-    """Extract the most important keywords using TF heuristics.
+def extract_keywords(
+    text: str, top_k: int = 10, *, with_weights: bool = False,
+    idf_fn: Callable[[str], float] | None = None,
+) -> list[str] | list[tuple[str, float]]:
+    """Extract the most important keywords using TF-IDF heuristics.
 
-    Simple but effective: frequent non-stop words that aren't too common.
+    When idf_fn is provided, multiplies TF by IDF to prefer rare terms.
+    When with_weights=True, returns [(keyword, weight), ...] instead.
     """
     tokens = tokenize_no_stop(text)
     if not tokens:
@@ -76,13 +81,21 @@ def extract_keywords(text: str, top_k: int = 10) -> list[str]:
         if len(word) < 2:
             continue
         tf = count / total
-        # Favor medium-frequency terms (not too rare, not too common)
         length_bonus = min(len(word) / 10, 1.0)
-        score = tf * length_bonus
+        idf = idf_fn(word) if idf_fn else 1.0
+        score = tf * length_bonus * idf
         scored.append((word, score))
 
     scored.sort(key=lambda x: x[1], reverse=True)
-    return [w for w, _ in scored[:top_k]]
+    top = scored[:top_k]
+
+    if with_weights:
+        if not top:
+            return []
+        max_score = top[0][1] if top[0][1] > 0 else 1.0
+        return [(w, round(s / max_score, 3)) for w, s in top]
+
+    return [w for w, _ in top]
 
 
 def split_sentences(text: str) -> list[str]:
@@ -150,21 +163,26 @@ def compress_text(text: str, max_length: int = 200) -> str:
     for i, sent in enumerate(sentences):
         tokens = set(tokenize_no_stop(sent))
         keyword_overlap = len(tokens & all_keywords)
-        # Favor earlier sentences and keyword-rich sentences
         position_bonus = 1.0 / (1 + i * 0.1)
         score = keyword_overlap * position_bonus
         scored.append((score, i, sent))
 
     scored.sort(reverse=True)
 
-    # Build summary by adding sentences in original order until limit
-    selected = sorted(scored, key=lambda x: x[1])
-    summary_parts = []
-    total_len = 0
-    for _, _, sent in selected:
-        if total_len + len(sent) + 2 > max_length:
-            break
-        summary_parts.append(sent)
-        total_len += len(sent) + 2
+    # Select top-scoring sentences, then restore original order
+    budget = max_length
+    top_scored = []
+    for score, idx, sent in scored:
+        if budget < len(sent) + 2:
+            continue
+        top_scored.append((score, idx, sent))
+        budget -= len(sent) + 2
+
+    if not top_scored and scored:
+        _, idx, sent = scored[0]
+        top_scored.append((scored[0][0], idx, sent[:max_length]))
+
+    top_scored.sort(key=lambda x: x[1])
+    summary_parts = [sent for _, _, sent in top_scored]
 
     return ". ".join(summary_parts) if summary_parts else text[:max_length]

@@ -25,13 +25,37 @@ from collections import defaultdict
 from typing import TYPE_CHECKING
 
 from ..types import Memory, MemoryType, Association, AssociationType
-from ..protocols import Embedder, StorageBackend
+
+_ASSOC_DECAY_RATES = {
+    AssociationType.TEMPORAL: 0.85,
+    AssociationType.EMOTIONAL: 0.92,
+    AssociationType.CAUSAL: 0.97,
+    AssociationType.THEMATIC: 0.96,
+    AssociationType.IDENTITY: 1.0,
+    AssociationType.CONTRAST: 0.95,
+}
+from ..protocols import Embedder, LLMProvider, StorageBackend
 from ..layers.semantic import SemanticLayer
 from ..utils.text import extract_keywords, compress_text
+from .llm_extract import extract_facts_with_llm
 
 if TYPE_CHECKING:
     from ..layers.identity import IdentityLayer
     from ..layers.relationship import RelationshipTracker
+
+
+_PERSONAL_INFO_PATTERNS = [
+    (_re.compile(r"my name is (\w+)", _re.I), "identity", 0.9, "my name is"),
+    (_re.compile(r"i(?:'m| am) (\w[\w\s]{1,30}?)(?:[.,!?]|$)", _re.I), "identity", 0.6, "i am"),
+    (_re.compile(r"i (?:really )?(?:love|like|enjoy|adore) (\w[\w\s]{1,30})", _re.I), "preferences", 0.7, "i love"),
+    (_re.compile(r"i (?:hate|dislike|can't stand) (\w[\w\s]{1,30})", _re.I), "preferences", 0.7, "i hate"),
+    (_re.compile(r"my favorite (\w[\w\s]{1,30})", _re.I), "preferences", 0.8, "my favorite"),
+    (_re.compile(r"i work (?:at|for|in) (\w[\w\s]{1,30})", _re.I), "identity", 0.8, "i work at"),
+    (_re.compile(r"i live in (\w[\w\s]{1,30})", _re.I), "identity", 0.8, "i live in"),
+    (_re.compile(r"my (?:dog|cat|pet)(?:'s| is| named) (\w+)", _re.I), "personal", 0.8, "my pet named"),
+    (_re.compile(r"i(?:'m| am) (\d+) years old", _re.I), "identity", 0.8, "i am"),
+    (_re.compile(r"my birthday is (.{5,20})", _re.I), "identity", 0.9, "my birthday is"),
+]
 
 
 class MemoryConsolidator:
@@ -47,6 +71,10 @@ class MemoryConsolidator:
         max_cluster_size: int = 20,
         relationship_tracker: RelationshipTracker | None = None,
         identity_layer: IdentityLayer | None = None,
+        min_prune_strength: float = 0.01,
+        ner=None,
+        llm: LLMProvider | None = None,
+        llm_max_cluster_chars: int = 8000,
     ) -> None:
         self.storage = storage
         self.embedder = embedder
@@ -56,6 +84,10 @@ class MemoryConsolidator:
         self.max_cluster_size = max_cluster_size
         self.relationships = relationship_tracker
         self.identity = identity_layer
+        self.min_prune_strength = min_prune_strength
+        self._ner = ner
+        self._llm = llm
+        self._llm_max_cluster_chars = llm_max_cluster_chars
         self._last_consolidation: float = 0
 
     def consolidate(self, user_id: str = "default") -> dict[str, int]:
@@ -77,7 +109,13 @@ class MemoryConsolidator:
         all_episodes = self.storage.get_memories_by_type(
             MemoryType.EPISODIC, user_id=user_id, limit=500
         )
-        episodes = [e for e in all_episodes if not e.metadata.get("consolidated")]
+        now_ts = time.time()
+        review_cooldown = 86400  # 24 hours before reconsidering unclustered episodes
+        episodes = [
+            e for e in all_episodes
+            if not e.metadata.get("consolidated")
+            and (now_ts - e.metadata.get("reviewed_at", 0)) > review_cooldown
+        ]
         stats["episodes_processed"] = len(episodes)
 
         if len(episodes) < self.min_cluster_size:
@@ -88,39 +126,91 @@ class MemoryConsolidator:
         clusters = self._cluster_memories(episodes)
         stats["clusters_found"] = len(clusters)
 
-        # Step 3: Extract facts from clusters large enough to be meaningful
+        # Pre-fetch people list once for the entire consolidation run
+        known_people = (
+            self.relationships.get_all_people(user_id)
+            if self.relationships else []
+        )
+
+        # Step 3: Extract facts from clusters and mark each cluster immediately.
+        # Per-cluster marking is crash-safe: if consolidation fails mid-way,
+        # already-processed clusters won't be re-processed on retry.
+        consolidated_ids: set[str] = set()
         for cluster in clusters:
             if len(cluster) >= self.min_cluster_size:
                 facts = self._extract_facts(cluster)
-                for fact, category, strength in facts:
+
+                # Batch-embed all fact texts before sequential storage
+                fact_texts = [fact for fact, _, _ in facts]
+                embeddings = self.semantic.pre_embed_batch(fact_texts)
+
+                for (fact, category, strength), emb in zip(facts, embeddings):
                     self.semantic.store_fact(
                         fact=fact,
                         category=category,
                         user_id=user_id,
                         base_strength=strength,
+                        embedding=emb,
                     )
                     stats["facts_extracted"] += 1
 
                     # Feed extracted facts back into identity/relationship layers
-                    self._feed_back(fact, category, user_id, stats)
+                    self._feed_back(fact, category, user_id, stats, known_people)
 
-        # Mark ALL processed episodes as consolidated — even those that
-        # didn't form large clusters. Re-processing unique episodes on
-        # future runs won't produce different results.
+                now = time.time()
+                for episode in cluster:
+                    episode.metadata["consolidated"] = True
+                    episode.metadata["consolidated_at"] = now
+                    episode.base_strength = max(0.1, episode.base_strength * 0.5)
+                    consolidated_ids.add(episode.id)
+                self.storage.update_memories_batch(cluster)
+            else:
+                # Small cluster — use reviewed_at cooldown so these episodes
+                # are reconsidered when more related episodes arrive
+                now = time.time()
+                for episode in cluster:
+                    episode.metadata["reviewed_at"] = now
+                self.storage.update_memories_batch(cluster)
+
+        # Mark unclustered episodes with a review timestamp
+        clustered_ids = {m.id for c in clusters for m in c}
+        unclustered = []
         now = time.time()
         for episode in episodes:
-            episode.metadata["consolidated"] = True
-            episode.metadata["consolidated_at"] = now
-            self.storage.update_memory(episode)
+            if episode.id not in clustered_ids:
+                episode.metadata["reviewed_at"] = now
+                unclustered.append(episode)
+        if unclustered:
+            self.storage.update_memories_batch(unclustered)
 
         # Step 4: Deduplicate semantic memories
         stats["duplicates_removed"] = self.semantic.deduplicate(user_id=user_id)
 
         # Step 5: Prune weak memories
-        stats["weak_memories_pruned"] = self.storage.prune_dead_memories()
+        stats["weak_memories_pruned"] = self.storage.prune_dead_memories(
+            min_strength=self.min_prune_strength, user_id=user_id,
+        )
 
-        # Step 6: Prune weak associations
-        self.storage.delete_weak_associations(min_strength=0.05)
+        # Step 6: Decay associations — skip if already decayed this run.
+        # Track last decay timestamp so a crash mid-consolidation won't
+        # double-decay on retry.
+        decay_state = self.storage.load_component_state("assoc_decay") or {}
+        last_decay = decay_state.get("last_decay_at", 0)
+        if time.time() - last_decay > 300:
+            decay_rates = {at.name: rate for at, rate in _ASSOC_DECAY_RATES.items()}
+            if hasattr(self.storage, "decay_associations_by_type"):
+                self.storage.decay_associations_by_type(decay_rates, user_id)
+            else:
+                all_assocs = self.storage.get_all_associations_for_user(user_id)
+                if all_assocs:
+                    for assoc in all_assocs:
+                        rate = _ASSOC_DECAY_RATES.get(assoc.association_type, 0.95)
+                        assoc.strength *= rate
+                    self.storage.update_associations_batch(all_assocs)
+            self.storage.delete_weak_associations(min_strength=0.05, user_id=user_id)
+            self.storage.save_component_state(
+                "assoc_decay", {"last_decay_at": time.time()},
+            )
 
         self._last_consolidation = time.time()
         return stats
@@ -143,6 +233,7 @@ class MemoryConsolidator:
         # or start a new cluster if nothing is close enough
         clusters: list[list[Memory]] = []
         centroids: list[list[float]] = []
+        cluster_counts: list[int] = []
 
         for mem in with_embeddings:
             best_cluster = -1
@@ -150,19 +241,28 @@ class MemoryConsolidator:
 
             for i, centroid in enumerate(centroids):
                 sim = self.embedder.similarity(mem.embedding, centroid)
-                if sim > best_sim and len(clusters[i]) < self.max_cluster_size:
+                if sim > best_sim and cluster_counts[i] < self.max_cluster_size:
                     best_sim = sim
                     best_cluster = i
 
             if best_cluster >= 0:
                 clusters[best_cluster].append(mem)
-                # Update centroid (running average)
-                centroids[best_cluster] = self._average_vectors(
-                    [m.embedding for m in clusters[best_cluster]]
+                # Incremental centroid update: O(d) instead of O(n*d)
+                # Re-normalize so dot-product similarity stays accurate
+                n = cluster_counts[best_cluster]
+                avg = [
+                    (c * n + e) / (n + 1)
+                    for c, e in zip(centroids[best_cluster], mem.embedding)
+                ]
+                mag = sum(v * v for v in avg) ** 0.5
+                centroids[best_cluster] = (
+                    [v / mag for v in avg] if mag > 1e-10 else avg
                 )
+                cluster_counts[best_cluster] = n + 1
             else:
                 clusters.append([mem])
                 centroids.append(mem.embedding[:])
+                cluster_counts.append(1)
 
         return clusters
 
@@ -173,41 +273,49 @@ class MemoryConsolidator:
 
         Returns list of (fact_text, category, strength) tuples.
 
-        This is a heuristic extraction — for production use with an LLM,
-        you'd send the cluster to the LLM for summarization. Here we use
-        keyword analysis and pattern detection.
+        When an LLM provider is available, uses it for high-quality extraction.
+        Falls back to keyword heuristics if the LLM is unavailable or fails.
         """
+        if self._llm is not None:
+            llm_facts = extract_facts_with_llm(
+                self._llm, cluster, max_cluster_chars=self._llm_max_cluster_chars,
+            )
+            if llm_facts is not None:
+                personal_facts = self._extract_personal_info(cluster)
+                seen = {f[0].lower() for f in llm_facts}
+                for pf in personal_facts:
+                    if pf[0].lower() not in seen:
+                        llm_facts.append(pf)
+                return llm_facts
+
+        return self._extract_facts_heuristic(cluster)
+
+    def _extract_facts_heuristic(
+        self, cluster: list[Memory]
+    ) -> list[tuple[str, str, float]]:
+        """Keyword-frequency heuristic fallback for fact extraction."""
         facts = []
 
-        # Collect all content
         all_content = " ".join(m.content for m in cluster)
-        all_keywords = extract_keywords(all_content, top_k=15)
 
-        # Identify recurring themes across the cluster
         keyword_frequency: dict[str, int] = defaultdict(int)
         for mem in cluster:
             mem_keywords = set(extract_keywords(mem.content, top_k=10))
             for kw in mem_keywords:
                 keyword_frequency[kw] += 1
 
-        # Keywords that appear in multiple episodes are likely important facts
         recurring = {
             kw: count for kw, count in keyword_frequency.items()
             if count >= max(2, len(cluster) // 3)
         }
 
         if recurring:
-            # Create a consolidated summary fact
             summary = compress_text(all_content, max_length=200)
-            top_keywords = sorted(recurring, key=recurring.get, reverse=True)[:5]
+            top_keywords = sorted(recurring, key=lambda k: recurring[k], reverse=True)[:5]
             category = top_keywords[0] if top_keywords else "general"
-
-            # Strength based on how many episodes contributed
             strength = min(0.9, 0.5 + 0.05 * len(cluster))
-
             facts.append((summary, category, strength))
 
-        # Look for personal information patterns
         personal_facts = self._extract_personal_info(cluster)
         facts.extend(personal_facts)
 
@@ -218,55 +326,52 @@ class MemoryConsolidator:
     ) -> list[tuple[str, str, float]]:
         """Extract personal information patterns from episodes.
 
-        Looks for patterns like:
-        - "my name is X" → identity fact
-        - "I like/love X" → preference fact
-        - "I work at X" → identity fact
-        - "my dog/cat/pet X" → personal fact
+        Uses regex patterns as the baseline. When NER is available,
+        supplements with spaCy entity extraction to catch structured
+        info the regexes miss (e.g. multi-word org names, locations
+        that aren't in the regex templates).
+
+        Deduplicates matches that appear multiple times across cluster episodes.
         """
+        seen: set[str] = set()
         facts = []
         all_text = " ".join(m.content.lower() for m in cluster)
 
-        # Pattern-based extraction (simple but effective)
-        import re
-
-        patterns = [
-            (r"my name is (\w+)", "identity", 0.9),
-            (r"i(?:'m| am) (\w[\w\s]{1,30}?)(?:[.,!?]|$)", "identity", 0.6),
-            (r"i (?:really )?(?:love|like|enjoy|adore) (\w[\w\s]{1,30})", "preferences", 0.7),
-            (r"i (?:hate|dislike|can't stand) (\w[\w\s]{1,30})", "preferences", 0.7),
-            (r"my favorite (\w[\w\s]{1,30})", "preferences", 0.8),
-            (r"i work (?:at|for|in) (\w[\w\s]{1,30})", "identity", 0.8),
-            (r"i live in (\w[\w\s]{1,30})", "identity", 0.8),
-            (r"my (?:dog|cat|pet)(?:'s| is| named) (\w+)", "personal", 0.8),
-            (r"i(?:'m| am) (\d+) years old", "identity", 0.8),
-            (r"my birthday is (.{5,20})", "identity", 0.9),
-        ]
-
-        for pattern, category, strength in patterns:
-            matches = re.findall(pattern, all_text)
+        # Regex-based extraction (always runs)
+        for pattern, category, strength, prefix in _PERSONAL_INFO_PATTERNS:
+            matches = pattern.findall(all_text)
             for match in matches:
-                fact_text = f"{pattern.split('(')[0].replace('\\', '').strip()} {match}".strip()
-                # Clean up the fact text
-                fact_text = re.sub(r'[?+*\\]', '', fact_text)
-                if len(fact_text) > 10:
+                fact_text = f"{prefix} {match}".strip()
+                if len(fact_text) > 10 and fact_text not in seen:
+                    seen.add(fact_text)
+                    facts.append((fact_text, category, strength))
+
+        # NER-based extraction (supplements regex when available)
+        if self._ner is not None:
+            all_text_original = " ".join(m.content for m in cluster)
+            ner_facts = self._ner.extract_personal_info(all_text_original)
+            for fact_text, category, strength in ner_facts:
+                fact_lower = fact_text.lower()
+                if fact_lower not in seen and len(fact_text) > 10:
+                    seen.add(fact_lower)
                     facts.append((fact_text, category, strength))
 
         return facts
 
     def _feed_back(
         self, fact: str, category: str, user_id: str, stats: dict,
+        known_people: list[dict] | None = None,
     ) -> None:
         """Feed an extracted fact back into identity and relationship layers.
 
         Closes the consolidation loop: episodic → semantic → identity/relationships.
+        Accepts a pre-fetched known_people list to avoid redundant DB queries.
         """
         # Feed identity-category facts to the identity layer
         if self.identity and category == "identity":
             trait = self._parse_identity_trait(fact)
             if trait:
                 name, value = trait
-                # Only set if not already known (don't overwrite explicit traits)
                 existing = self.identity.get_trait(name, user_id=user_id)
                 if existing is None:
                     self.identity.set_trait(
@@ -275,10 +380,9 @@ class MemoryConsolidator:
                     stats["identity_traits_updated"] += 1
 
         # Feed facts that mention known people to the relationship tracker
-        if self.relationships:
-            all_people = self.relationships.get_all_people(user_id)
+        if self.relationships and known_people:
             fact_lower = fact.lower()
-            for person in all_people:
+            for person in known_people:
                 person_name = person.get("name", "")
                 if person_name and person_name.lower() in fact_lower:
                     self.relationships.add_fact_about_person(
@@ -304,18 +408,6 @@ class MemoryConsolidator:
                 if value:
                     return (trait_name, value)
         return None
-
-    def _average_vectors(self, vectors: list[list[float]]) -> list[float]:
-        """Compute the centroid of a list of vectors."""
-        if not vectors:
-            return []
-        dim = len(vectors[0])
-        result = [0.0] * dim
-        for vec in vectors:
-            for i in range(dim):
-                result[i] += vec[i]
-        n = len(vectors)
-        return [v / n for v in result]
 
     def should_consolidate(self, interval_hours: float = 1.0) -> bool:
         """Check if enough time has passed since last consolidation."""

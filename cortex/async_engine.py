@@ -24,12 +24,198 @@ remain synchronous since they don't block.
 from __future__ import annotations
 
 import asyncio
-from typing import Optional
+from functools import cached_property
+from typing import Any
 
 from .config import CortexConfig
 from .engine import CortexEngine
 from .protocols import Embedder, StorageBackend
 from .types import EmotionalState, EmotionalTone, Memory, RetrievalResult
+
+
+# ========== Async Sub-API Wrappers ==========
+# Each wraps the sync sub-API's methods in asyncio.to_thread() so
+# they never block the event loop.
+
+
+class _AsyncIdentityAPI:
+    __slots__ = ("_sync",)
+
+    def __init__(self, sync_api) -> None:
+        self._sync = sync_api
+
+    async def set_trait(
+        self, trait_name: str, trait_value: str, category: str = "personality",
+    ) -> Memory:
+        return await asyncio.to_thread(
+            self._sync.set_trait, trait_name, trait_value, category,
+        )
+
+    async def get_trait(self, trait_name: str) -> str | None:
+        return await asyncio.to_thread(self._sync.get_trait, trait_name)
+
+    async def get_all_traits(self) -> dict[str, str]:
+        return await asyncio.to_thread(self._sync.get_all_traits)
+
+    async def get_context(self) -> str:
+        return await asyncio.to_thread(self._sync.get_context)
+
+
+class _AsyncPeopleAPI:
+    __slots__ = ("_sync",)
+
+    def __init__(self, sync_api) -> None:
+        self._sync = sync_api
+
+    async def get(self, name: str) -> dict | None:
+        return await asyncio.to_thread(self._sync.get, name)
+
+    async def get_all(self) -> list[dict]:
+        return await asyncio.to_thread(self._sync.get_all)
+
+    async def get_family(self) -> list[dict]:
+        return await asyncio.to_thread(self._sync.get_family)
+
+    async def get_stale(self, days: float = 90) -> list[dict]:
+        return await asyncio.to_thread(self._sync.get_stale, days)
+
+    async def get_emotional_triggers(self, tone: EmotionalTone) -> list[str]:
+        return await asyncio.to_thread(self._sync.get_emotional_triggers, tone)
+
+
+class _AsyncMoodAPI:
+    __slots__ = ("_sync",)
+
+    def __init__(self, sync_api) -> None:
+        self._sync = sync_api
+
+    async def get_trend(self, days: int = 30) -> dict:
+        return await asyncio.to_thread(self._sync.get_trend, days)
+
+    async def compare_to_baseline(self, current_emotion: EmotionalState) -> dict:
+        return await asyncio.to_thread(
+            self._sync.compare_to_baseline, current_emotion,
+        )
+
+    async def get_topic_correlations(self) -> list[dict]:
+        return await asyncio.to_thread(self._sync.get_topic_correlations)
+
+    async def get_emotional_profile(self) -> dict[str, float]:
+        return await asyncio.to_thread(self._sync.get_emotional_profile)
+
+
+class _AsyncHabitsAPI:
+    __slots__ = ("_sync",)
+
+    def __init__(self, sync_api) -> None:
+        self._sync = sync_api
+
+    async def analyze(self) -> dict:
+        return await asyncio.to_thread(self._sync.analyze)
+
+    async def is_unusual_time(self) -> dict:
+        return await asyncio.to_thread(self._sync.is_unusual_time)
+
+    async def detect_frequency_change(self, recent_days: int = 14) -> dict:
+        return await asyncio.to_thread(
+            self._sync.detect_frequency_change, recent_days,
+        )
+
+    async def get_topic_schedule(self) -> list[dict]:
+        return await asyncio.to_thread(self._sync.get_topic_schedule)
+
+
+class _AsyncCalendarAPI:
+    __slots__ = ("_sync",)
+
+    def __init__(self, sync_api) -> None:
+        self._sync = sync_api
+
+    async def get_upcoming_events(self, within_days: int = 7) -> list[dict]:
+        return await asyncio.to_thread(
+            self._sync.get_upcoming_events, within_days,
+        )
+
+    async def store_event(
+        self, title: str, month: int, day: int,
+        recurring: bool = True, event_type: str = "custom",
+    ) -> Memory | None:
+        return await asyncio.to_thread(
+            self._sync.store_event, title, month, day, recurring, event_type,
+        )
+
+    async def check_anniversary(self) -> dict | None:
+        return await asyncio.to_thread(self._sync.check_anniversary)
+
+    async def get_todays_activities(self) -> list[str]:
+        return await asyncio.to_thread(self._sync.get_todays_activities)
+
+
+class _AsyncForgettingAPI:
+    __slots__ = ("_sync",)
+
+    def __init__(self, sync_api) -> None:
+        self._sync = sync_api
+
+    async def forget_topic(self, topic: str, mode: str = "suppress") -> dict:
+        return await asyncio.to_thread(self._sync.forget_topic, topic, mode)
+
+    async def forget_person(self, person_name: str, mode: str = "suppress") -> dict:
+        return await asyncio.to_thread(
+            self._sync.forget_person, person_name, mode,
+        )
+
+    async def forget_time_range(
+        self, start_time: float, end_time: float, mode: str = "suppress",
+    ) -> dict:
+        return await asyncio.to_thread(
+            self._sync.forget_time_range, start_time, end_time, mode,
+        )
+
+    async def undo(self) -> dict:
+        return await asyncio.to_thread(self._sync.undo)
+
+    async def preview(self, topic: str) -> list[dict]:
+        return await asyncio.to_thread(self._sync.preview, topic)
+
+
+class _AsyncProactiveAPI:
+    __slots__ = ("_sync",)
+
+    def __init__(self, sync_api) -> None:
+        self._sync = sync_api
+
+    async def suggest(
+        self, current_content: str,
+        current_emotion: EmotionalState | None = None,
+        limit: int = 3,
+    ) -> list[dict]:
+        return await asyncio.to_thread(
+            self._sync.suggest, current_content, current_emotion, limit,
+        )
+
+    async def suggest_for_returning_user(
+        self, limit: int = 3, min_absence_hours: float = 24,
+    ) -> list[dict]:
+        return await asyncio.to_thread(
+            self._sync.suggest_for_returning_user, limit, min_absence_hours,
+        )
+
+
+class _AsyncRapportAPI:
+    __slots__ = ("_sync",)
+
+    def __init__(self, sync_api) -> None:
+        self._sync = sync_api
+
+    async def assess(self) -> dict:
+        return await asyncio.to_thread(self._sync.assess)
+
+    async def get_level(self) -> str:
+        return await asyncio.to_thread(self._sync.get_level)
+
+    async def get_disclosure_history(self) -> list[dict]:
+        return await asyncio.to_thread(self._sync.get_disclosure_history)
 
 
 class AsyncCortexEngine:
@@ -49,9 +235,13 @@ class AsyncCortexEngine:
         *,
         storage: StorageBackend | None = None,
         embedder: Embedder | None = None,
+        ner=None,
+        emotion_detector=None,
+        llm=None,
     ) -> None:
         self._engine = CortexEngine(
             config, storage=storage, embedder=embedder,
+            ner=ner, emotion_detector=emotion_detector, llm=llm,
         )
 
     @classmethod
@@ -61,10 +251,14 @@ class AsyncCortexEngine:
         *,
         storage: StorageBackend | None = None,
         embedder: Embedder | None = None,
+        ner=None,
+        emotion_detector=None,
+        llm=None,
     ) -> AsyncCortexEngine:
         """Async factory — runs construction off the event loop."""
         return await asyncio.to_thread(
             cls, config, storage=storage, embedder=embedder,
+            ner=ner, emotion_detector=emotion_detector, llm=llm,
         )
 
     # ========== Async Context Manager ==========
@@ -283,6 +477,18 @@ class AsyncCortexEngine:
 
     # ========== Calendar Awareness ==========
 
+    async def store_event(
+        self,
+        title: str,
+        month: int,
+        day: int,
+        recurring: bool = True,
+        event_type: str = "custom",
+    ) -> Memory | None:
+        return await asyncio.to_thread(
+            self._engine.store_event, title, month, day, recurring, event_type,
+        )
+
     async def get_upcoming_events(self, within_days: int = 7) -> list[dict]:
         return await asyncio.to_thread(self._engine.get_upcoming_events, within_days)
 
@@ -306,6 +512,15 @@ class AsyncCortexEngine:
             query, current_emotion, max_tokens, include_proactive,
         )
 
+    # ========== Tag Search ==========
+
+    async def search_by_tags(
+        self, tags: list[str], limit: int = 50,
+    ) -> list[Memory]:
+        return await asyncio.to_thread(
+            self._engine.search_by_tags, tags, limit,
+        )
+
     # ========== Maintenance ==========
 
     async def consolidate(self) -> dict[str, int]:
@@ -320,6 +535,9 @@ class AsyncCortexEngine:
     async def get_growth_stats(self) -> dict:
         return await asyncio.to_thread(self._engine.get_growth_stats)
 
+    async def export_user_data(self) -> dict[str, Any]:
+        return await asyncio.to_thread(self._engine.export_user_data)
+
     def performance_report(self) -> str:
         return self._engine.performance_report()
 
@@ -327,40 +545,40 @@ class AsyncCortexEngine:
         await asyncio.to_thread(self._engine.close)
 
     # ========== Sub-API Access ==========
-    # Sub-APIs are sync property accessors on the inner engine.
-    # They're lightweight cached_property lookups — no I/O.
+    # Async wrappers around each sync sub-API. Every method that
+    # touches storage runs via asyncio.to_thread() under the hood.
 
-    @property
-    def identity(self):
-        return self._engine.identity
+    @cached_property
+    def identity(self) -> _AsyncIdentityAPI:
+        return _AsyncIdentityAPI(self._engine.identity)
 
-    @property
-    def people(self):
-        return self._engine.people
+    @cached_property
+    def people(self) -> _AsyncPeopleAPI:
+        return _AsyncPeopleAPI(self._engine.people)
 
-    @property
-    def mood(self):
-        return self._engine.mood
+    @cached_property
+    def mood(self) -> _AsyncMoodAPI:
+        return _AsyncMoodAPI(self._engine.mood)
 
-    @property
-    def habits(self):
-        return self._engine.habits
+    @cached_property
+    def habits(self) -> _AsyncHabitsAPI:
+        return _AsyncHabitsAPI(self._engine.habits)
 
-    @property
-    def calendar(self):
-        return self._engine.calendar
+    @cached_property
+    def calendar(self) -> _AsyncCalendarAPI:
+        return _AsyncCalendarAPI(self._engine.calendar)
 
-    @property
-    def forgetting(self):
-        return self._engine.forgetting
+    @cached_property
+    def forgetting(self) -> _AsyncForgettingAPI:
+        return _AsyncForgettingAPI(self._engine.forgetting)
 
-    @property
-    def proactive(self):
-        return self._engine.proactive
+    @cached_property
+    def proactive(self) -> _AsyncProactiveAPI:
+        return _AsyncProactiveAPI(self._engine.proactive)
 
-    @property
-    def rapport(self):
-        return self._engine.rapport
+    @cached_property
+    def rapport(self) -> _AsyncRapportAPI:
+        return _AsyncRapportAPI(self._engine.rapport)
 
     @property
     def context(self):

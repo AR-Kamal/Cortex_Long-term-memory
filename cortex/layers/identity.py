@@ -76,11 +76,17 @@ class IdentityLayer:
             existing.content = f"{trait_name}: {trait_value}"
             existing.summary = f"{trait_name}: {trait_value}"
             existing.embedding = self.embedder.embed(existing.content)
+            self.embedder.update_idf(existing.content)
             self.storage.update_memory(existing)
+            keywords = extract_keywords(existing.content, top_k=10)
+            keywords.extend([trait_name, _IDENTITY_TAG])
+            self.storage.refresh_memory_keywords(existing.id, keywords)
             return existing
 
         # Create new identity memory
         content = f"{trait_name}: {trait_value}"
+        embedding = self.embedder.embed(content)
+        self.embedder.update_idf(content)
         memory = Memory(
             content=content,
             summary=content,
@@ -89,7 +95,7 @@ class IdentityLayer:
             base_strength=1.0,   # Maximum strength
             decay_rate=0.0,      # NEVER decays
             reinforcement_bonus=0.0,
-            embedding=self.embedder.embed(content),
+            embedding=embedding,
             tags={_IDENTITY_TAG, category, trait_name},
             metadata={
                 "identity": True,
@@ -118,6 +124,7 @@ class IdentityLayer:
         # Search by keyword for fast lookup
         results = self.storage.search_by_keywords(
             [_IDENTITY_TAG, trait_name], user_id=user_id, limit=10,
+            memory_type=MemoryType.SEMANTIC,
         )
         for mem, _score in results:
             if mem.metadata.get("identity") and mem.metadata.get("trait_name") == trait_name:
@@ -128,6 +135,7 @@ class IdentityLayer:
         """Get all personality traits as a {name: value} dict."""
         results = self.storage.search_by_keywords(
             [_IDENTITY_TAG], user_id=user_id, limit=200,
+            memory_type=MemoryType.SEMANTIC,
         )
         traits = {}
         for mem, _score in results:
@@ -142,10 +150,9 @@ class IdentityLayer:
         self, category: str, user_id: str = "default",
     ) -> dict[str, str]:
         """Get traits in a specific category."""
-        all_traits = self.get_all_traits(user_id)
-        # Filter by checking the memory metadata
         results = self.storage.search_by_keywords(
             [_IDENTITY_TAG, category], user_id=user_id, limit=200,
+            memory_type=MemoryType.SEMANTIC,
         )
         filtered = {}
         for mem, _score in results:
@@ -191,6 +198,7 @@ class IdentityLayer:
         query_emb = self.embedder.embed(query)
         results = self.storage.search_by_keywords(
             [_IDENTITY_TAG], user_id=user_id, limit=50,
+            memory_type=MemoryType.SEMANTIC,
         )
 
         scored = []

@@ -17,9 +17,6 @@ you had with that friend about movies → a movie recommendation.
 
 from __future__ import annotations
 
-import time
-from typing import Optional
-
 from ..types import Association, AssociationType, Memory
 from ..protocols import StorageBackend
 
@@ -85,12 +82,11 @@ class AssociationGraph:
             time_diff = abs(new_memory.created_at - other.created_at)
             if time_diff < self.temporal_window:
                 temporal_strength = 1.0 - (time_diff / self.temporal_window)
-                assoc = self.link(
-                    new_memory, other,
-                    AssociationType.TEMPORAL,
+                associations.append(Association(
+                    source_id=new_memory.id, target_id=other.id,
+                    association_type=AssociationType.TEMPORAL,
                     strength=temporal_strength * 0.7,
-                )
-                associations.append(assoc)
+                ))
 
             # Thematic association: similar embeddings
             if (
@@ -100,34 +96,34 @@ class AssociationGraph:
             ):
                 sim = embedder.similarity(new_memory.embedding, other.embedding)
                 if sim > self.auto_threshold:
-                    assoc = self.link(
-                        new_memory, other,
-                        AssociationType.THEMATIC,
+                    associations.append(Association(
+                        source_id=new_memory.id, target_id=other.id,
+                        association_type=AssociationType.THEMATIC,
                         strength=sim,
-                    )
-                    associations.append(assoc)
+                    ))
 
             # Emotional association: similar emotional states
             if new_memory.emotion.intensity() > 0.3 and other.emotion.intensity() > 0.3:
                 emo_sim = new_memory.emotion.similarity(other.emotion)
                 if emo_sim > 0.6:
-                    assoc = self.link(
-                        new_memory, other,
-                        AssociationType.EMOTIONAL,
+                    associations.append(Association(
+                        source_id=new_memory.id, target_id=other.id,
+                        association_type=AssociationType.EMOTIONAL,
                         strength=emo_sim * 0.6,
-                    )
-                    associations.append(assoc)
+                    ))
 
             # Shared tags → identity/thematic link
             shared_tags = new_memory.tags & other.tags
             if shared_tags:
                 tag_strength = min(len(shared_tags) / 3, 1.0)
-                assoc = self.link(
-                    new_memory, other,
-                    AssociationType.IDENTITY,
+                associations.append(Association(
+                    source_id=new_memory.id, target_id=other.id,
+                    association_type=AssociationType.IDENTITY,
                     strength=tag_strength * 0.5,
-                )
-                associations.append(assoc)
+                ))
+
+        if associations:
+            self.storage.store_associations_batch(associations)
 
         # Enforce max associations limit (keep strongest)
         self._enforce_limit(new_memory.id)
@@ -198,20 +194,24 @@ class AssociationGraph:
         decay_factor: float = 0.6,
         min_activation: float = 0.1,
         max_total: int = 50,
-    ) -> dict[str, float]:
+    ) -> tuple[dict[str, float], dict[str, int]]:
         """Spreading activation through the association graph.
 
         Starting from seed memories, activation "ripples" outward through
         associations. Each hop reduces activation by decay_factor.
-        Returns a dict of {memory_id: activation_level}.
+
+        Returns (activations, depths) where:
+        - activations: {memory_id: activation_level}
+        - depths: {memory_id: bfs_depth} (0 for seeds, 1+ for discovered)
 
         Uses batch association loading — one SQL query per depth level
         instead of one per frontier node.
         """
-        # Initialize activation for seeds
         activation: dict[str, float] = {}
+        depths: dict[str, int] = {}
         for seed_id in seed_ids:
             activation[seed_id] = 1.0
+            depths[seed_id] = 0
 
         # BFS with decaying activation
         frontier = [(sid, 1.0) for sid in seed_ids]
@@ -239,22 +239,23 @@ class AssociationGraph:
                         continue
 
                     if neighbor_id in activation:
-                        # Merge activations (multiple paths reinforce)
-                        activation[neighbor_id] = max(
-                            activation[neighbor_id], new_activation
+                        # Additive merge: convergent paths reinforce each other
+                        activation[neighbor_id] = min(
+                            1.0, activation[neighbor_id] + new_activation
                         )
                     else:
                         activation[neighbor_id] = new_activation
+                        depths[neighbor_id] = depth + 1
 
                     if neighbor_id not in visited:
                         visited.add(neighbor_id)
-                        next_frontier.append((neighbor_id, new_activation))
+                        next_frontier.append((neighbor_id, activation[neighbor_id]))
 
             frontier = next_frontier
             if not frontier:
                 break
 
-        return activation
+        return activation, depths
 
     def reinforce_path(self, memory_ids: list[str], bonus: float = 0.05) -> None:
         """Reinforce associations along a retrieval path.
@@ -277,23 +278,47 @@ class AssociationGraph:
             pairs.add((memory_ids[i + 1], memory_ids[i]))  # Either direction
 
         # Find and reinforce associations that connect consecutive path nodes
+        reinforced = []
         for mid in memory_ids:
             for assoc in all_assocs.get(mid, []):
                 pair = (assoc.source_id, assoc.target_id)
                 if pair in pairs:
                     assoc.reinforce(bonus)
-                    self.storage.store_association(assoc)
-                    # Remove the pair so we don't reinforce the same edge twice
+                    reinforced.append(assoc)
                     pairs.discard(pair)
                     pairs.discard((pair[1], pair[0]))
+        if reinforced:
+            self.storage.update_associations_batch(reinforced)
 
     def _enforce_limit(self, memory_id: str) -> None:
-        """Keep only the strongest associations for a memory."""
+        """Keep associations to the strongest unique neighbors.
+
+        Counts unique neighbor IDs rather than total associations,
+        so a memory with multiple association types to the same neighbor
+        doesn't inflate the count.
+        """
         assocs = self.storage.get_outgoing_associations(memory_id)
-        if len(assocs) <= self.max_per_memory:
+
+        by_neighbor: dict[str, list[Association]] = {}
+        for a in assocs:
+            by_neighbor.setdefault(a.target_id, []).append(a)
+
+        if len(by_neighbor) <= self.max_per_memory:
             return
 
-        # Keep top-N by strength, delete the rest
-        assocs.sort(key=lambda a: a.strength, reverse=True)
-        for assoc in assocs[self.max_per_memory:]:
-            self.storage.delete_association(assoc.id)
+        ranked = sorted(
+            by_neighbor.items(),
+            key=lambda kv: max(a.strength for a in kv[1]),
+            reverse=True,
+        )
+
+        to_delete = []
+        for _neighbor, assoc_list in ranked[self.max_per_memory:]:
+            to_delete.extend(a.id for a in assoc_list)
+
+        if to_delete:
+            try:
+                self.storage.delete_associations_batch(to_delete)
+            except AttributeError:
+                for aid in to_delete:
+                    self.storage.delete_association(aid)

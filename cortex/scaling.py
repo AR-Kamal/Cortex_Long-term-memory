@@ -29,6 +29,7 @@ from collections import OrderedDict
 
 from .config import CortexConfig
 from .engine import CortexEngine
+from .protocols import Embedder
 from .storage.shard_manager import ShardManager
 
 
@@ -38,10 +39,29 @@ class CortexManager:
     Each user gets a fully isolated CortexEngine backed by their own
     SQLite database. The manager handles connection pooling, idle
     cleanup, and user lifecycle.
+
+    For transformer embedders, pass a shared embedder instance to avoid
+    loading the model once per user:
+
+        embedder = TransformerEmbedder()
+        manager = CortexManager(config, embedder=embedder)
+
+    When NER is enabled in config, the spaCy model is loaded once and
+    shared across all user engines automatically.
     """
 
-    def __init__(self, config: CortexConfig | None = None) -> None:
+    def __init__(
+        self,
+        config: CortexConfig | None = None,
+        *,
+        embedder: Embedder | None = None,
+        llm=None,
+    ) -> None:
         self.config = config or CortexConfig()
+        self._shared_embedder = embedder
+        self._shared_llm = llm
+        self._shared_ner = CortexEngine._create_ner(self.config)
+        self._shared_emotion = CortexEngine._create_emotion_detector(self.config)
         self._shard_mgr = ShardManager(
             data_dir=self.config.data_dir,
             max_open=self.config.scale.max_open_shards,
@@ -69,6 +89,8 @@ class CortexManager:
             user_config = CortexConfig(
                 storage=self.config.storage,
                 embedding=self.config.embedding,
+                ner=self.config.ner,
+                emotion=self.config.emotion,
                 decay=self.config.decay,
                 retrieval=self.config.retrieval,
                 consolidation=self.config.consolidation,
@@ -82,9 +104,21 @@ class CortexManager:
             # If sharding is enabled, override the DB path to user's shard
             if self.config.scale.per_user_sharding:
                 backend = self._shard_mgr.get_backend(user_id)
-                engine = CortexEngine._from_backend(user_config, backend)
+                engine = CortexEngine._from_backend(
+                    user_config, backend,
+                    embedder=self._shared_embedder,
+                    ner=self._shared_ner,
+                    emotion_detector=self._shared_emotion,
+                    llm=self._shared_llm,
+                )
             else:
-                engine = CortexEngine(user_config)
+                engine = CortexEngine(
+                    user_config,
+                    embedder=self._shared_embedder,
+                    ner=self._shared_ner,
+                    emotion_detector=self._shared_emotion,
+                    llm=self._shared_llm,
+                )
 
             self._engines[user_id] = engine
             return engine
@@ -101,6 +135,11 @@ class CortexManager:
             engine.close()
         if self.config.scale.per_user_sharding:
             self._shard_mgr.close_user(user_id)
+
+    def export_user_data(self, user_id: str) -> dict:
+        """Export all data for a user (GDPR data portability)."""
+        engine = self.get_engine(user_id)
+        return engine.export_user_data()
 
     def delete_user(self, user_id: str) -> None:
         """Permanently delete all data for a user.
@@ -129,13 +168,11 @@ class CortexManager:
         Call this periodically (e.g., every few minutes) to free
         resources from users who haven't interacted recently.
         """
-        # Close idle shard connections
         closed = self._shard_mgr.close_idle()
 
-        # Also remove stale engine references
+        # Remove engine references whose shards were just closed
         with self._lock:
-            with self._shard_mgr._lock:
-                active_shards = set(self._shard_mgr._pool.keys())
+            active_shards = self._shard_mgr.active_user_ids()
             stale = [uid for uid in self._engines if uid not in active_shards]
             for uid in stale:
                 self._engines.pop(uid, None)

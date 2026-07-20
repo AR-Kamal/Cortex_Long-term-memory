@@ -329,12 +329,16 @@ engine.store_message("user", "Just finished my morning run")  # Monday
 engine.store_message("user", "Back from the morning run")     # Tuesday
 # ...after a few observations, the pattern is recognized
 
-habits = engine.habits.get_active()
-# → [{"pattern": "morning run", "cadence": "daily", "confidence": 0.8}, ...]
+habits = engine.habits.analyze()
+# → {"schedule": {"peak_hours": [21, 22]}, "weekly_pattern": {...}, ...}
 
-# Surface at the right moment
-reminders = engine.habits.relevant_now()
-# → "Usually does a morning run around this time"
+# Is this an unusual time to interact?
+unusual = engine.habits.is_unusual_time()
+# → {"is_unusual": True, "detail": "3 AM is outside your typical hours"}
+
+# Time-of-day topic preferences
+schedule = engine.habits.get_topic_schedule()
+# → [{"topic": "gaming", "preferred_hours": [20, 21, 22]}, ...]
 ```
 
 ### Rapport Tracking
@@ -342,7 +346,7 @@ reminders = engine.habits.relevant_now()
 ```python
 # Rapport updates automatically with each interaction
 level = engine.rapport.get_level()        # "new" | "acquaintance" | "familiar" | "close"
-score = engine.rapport.get_score()        # 0.0 → 1.0
+rapport = engine.rapport.assess()         # full dict with score, components, guidance
 
 # Use it to route models, gate personal topics, or adjust tone:
 if level in ("familiar", "close"):
@@ -354,19 +358,23 @@ else:
 ### Calendar Awareness
 
 ```python
-# Date-anchored facts
-engine.calendar.add_event(
-    "Emma's birthday", date="1998-03-15", recurring="yearly",
-)
-engine.calendar.add_event(
-    "Job interview", date="2025-11-20", recurring=None,
-)
+# Dates are auto-extracted from conversation
+engine.store_message("user", "Emma's birthday is March 15th")
+engine.store_message("user", "I have a job interview on November 20th")
+
+# Or add events programmatically
+engine.calendar.store_event("Emma's birthday", month=3, day=15)
+engine.calendar.store_event("Job interview", month=11, day=20, recurring=False)
 
 # Surface what's relevant today / this week
-today = engine.calendar.upcoming(within_days=0)
-# → [{"event": "Emma's birthday", "days_away": 0}]
+today = engine.calendar.get_upcoming_events(within_days=0)
+# → [{"description": "Emma's birthday", "days_until": 0, "is_today": True}]
 
-week = engine.calendar.upcoming(within_days=7)
+week = engine.calendar.get_upcoming_events(within_days=7)
+
+# Check for interaction anniversaries
+anniversary = engine.calendar.check_anniversary()
+# → {"milestone": "1 year", ...} or None
 ```
 
 ### Sub-API Namespaces
@@ -460,7 +468,7 @@ world_of_memory/
 │   │   ├── habits.py                # Recurring routine detection
 │   │   ├── rapport.py               # Relationship depth scoring
 │   │   ├── calendar_aware.py        # Date-anchored facts and reminders
-│   │   └── context_namespace.py     # Context builder for LLM prompt injection
+│   │   └── context_namespace.py     # Memory namespace + privacy mode management
 │   ├── graph/
 │   │   └── associations.py          # Association graph + traversal
 │   ├── consolidation/

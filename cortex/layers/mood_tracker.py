@@ -347,9 +347,14 @@ class MoodTracker:
     def _get_snapshots(self, user_id: str, days: int) -> list[Memory]:
         """Get mood snapshots within a time window."""
         cutoff = time.time() - (days * 86400)
+        if hasattr(self.storage, "get_mood_snapshots"):
+            return self.storage.get_mood_snapshots(
+                user_id=user_id, since=cutoff, limit=500,
+            )
         results = self.storage.search_by_keywords(
             [_MOOD_TAG], user_id=user_id, limit=500,
-            include_archived=True,  # Mood history should include old data
+            include_archived=True,
+            memory_type=MemoryType.SEMANTIC,
         )
         return [
             mem for mem, _score in results

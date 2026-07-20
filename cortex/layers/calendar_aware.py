@@ -40,26 +40,6 @@ _MONTHS = {
 
 _ORDINAL_STRIP = re.compile(r"(\d+)(?:st|nd|rd|th)")
 
-# Patterns for extracting dates from text
-_DATE_PATTERNS = [
-    # "my birthday is March 15" / "March 15th" / "on March 15"
-    re.compile(
-        r"\b(?:my\s+)?birthday\s+(?:is\s+)?(?:on\s+)?("
-        + "|".join(_MONTHS.keys())
-        + r")\s+(\d{1,2})(?:st|nd|rd|th)?\b",
-        re.I,
-    ),
-    # "on [Month] [Day]" / "[Month] [Day]" with event context
-    re.compile(
-        r"\b(?:on|this|next|last|every)\s+("
-        + "|".join(k for k in _MONTHS if len(k) > 3)
-        + r")\s+(\d{1,2})(?:st|nd|rd|th)?\b",
-        re.I,
-    ),
-    # "MM/DD" or "MM-DD" date format
-    re.compile(r"\b(\d{1,2})[/-](\d{1,2})\b"),
-]
-
 # Birthday-specific patterns
 _BIRTHDAY_PATTERNS = [
     re.compile(
@@ -156,19 +136,28 @@ class CalendarAwareness:
 
         return stored
 
+    def _fetch_calendar_memories(
+        self, user_id: str = "default",
+    ) -> list[Memory]:
+        """Fetch all calendar-tagged memories once (shared by multiple queries)."""
+        results = self.storage.search_by_keywords(
+            [_CALENDAR_TAG], user_id=user_id, limit=200,
+            memory_type=MemoryType.SEMANTIC,
+        )
+        return [mem for mem, _score in results]
+
     def get_upcoming_events(
         self,
         user_id: str = "default",
         within_days: int = 7,
+        _prefetched: list[Memory] | None = None,
     ) -> list[dict]:
         """Check for upcoming calendar events.
 
         Returns events happening within the next N days.
         Checks both one-time events and recurring annual events (birthdays).
         """
-        results = self.storage.search_by_keywords(
-            [_CALENDAR_TAG], user_id=user_id, limit=200,
-        )
+        calendar_mems = _prefetched or self._fetch_calendar_memories(user_id)
 
         now = time.time()
         today = time.localtime(now)
@@ -176,7 +165,7 @@ class CalendarAwareness:
         current_day = today.tm_mday
 
         upcoming = []
-        for mem, _score in results:
+        for mem in calendar_mems:
             if not mem.metadata.get("calendar_event"):
                 continue
 
@@ -184,7 +173,6 @@ class CalendarAwareness:
             event_day = mem.metadata.get("event_day")
 
             if event_month and event_day:
-                # Check if this date falls within the window
                 days_until = self._days_until(
                     current_month, current_day, event_month, event_day,
                 )
@@ -255,17 +243,25 @@ class CalendarAwareness:
 
         return None
 
-    def get_recurring_events(self, user_id: str = "default") -> list[dict]:
+    def get_recurring_events(
+        self, user_id: str = "default",
+        _prefetched: list[Memory] | None = None,
+    ) -> list[dict]:
         """Get all stored recurring events (weekly patterns).
 
         Returns things like "Friday: movie night", "Sunday: anime".
         """
-        results = self.storage.search_by_keywords(
-            [_CALENDAR_TAG, "recurring_weekly"], user_id=user_id, limit=50,
-        )
+        if _prefetched is not None:
+            candidates = _prefetched
+        else:
+            results = self.storage.search_by_keywords(
+                [_CALENDAR_TAG, "recurring_weekly"], user_id=user_id, limit=50,
+                memory_type=MemoryType.SEMANTIC,
+            )
+            candidates = [mem for mem, _score in results]
 
         events = []
-        for mem, _score in results:
+        for mem in candidates:
             if mem.metadata.get("event_type") == "recurring_weekly":
                 events.append({
                     "description": mem.metadata.get("event_description", ""),
@@ -274,18 +270,54 @@ class CalendarAwareness:
                 })
         return events
 
-    def is_recurring_day(self, user_id: str = "default") -> list[str]:
+    def is_recurring_day(
+        self, user_id: str = "default",
+        _prefetched: list[Memory] | None = None,
+    ) -> list[str]:
         """Check if today matches any recurring weekly events.
 
         Returns list of activity descriptions for today's weekday.
         "It's Friday — movie night!"
         """
         today_weekday = time.strftime("%A").lower()
-        events = self.get_recurring_events(user_id)
+        events = self.get_recurring_events(user_id, _prefetched=_prefetched)
         return [
             e["description"] for e in events
             if e.get("weekday", "").lower() == today_weekday
         ]
+
+    def store_event(
+        self,
+        title: str,
+        month: int,
+        day: int,
+        user_id: str = "default",
+        recurring: bool = True,
+        event_type: str = "custom",
+    ) -> Memory | None:
+        """Programmatically store a calendar event.
+
+        Args:
+            title: Event description (e.g. "Emma's birthday")
+            month: Month number (1-12)
+            day: Day of month (1-31)
+            user_id: User who owns this event
+            recurring: Whether this repeats yearly
+            event_type: Event category (e.g. "birthday", "custom")
+        """
+        if not 1 <= month <= 12:
+            raise ValueError(f"month must be 1-12, got {month}")
+        if not 1 <= day <= 31:
+            raise ValueError(f"day must be 1-31, got {day}")
+        return self._store_event(
+            event_type=event_type,
+            month=month,
+            day=day,
+            description=title,
+            context=title,
+            user_id=user_id,
+            recurring=recurring,
+        )
 
     # === Internal ===
 
@@ -304,6 +336,7 @@ class CalendarAwareness:
         # Check for duplicates
         existing = self.storage.search_by_keywords(
             [_CALENDAR_TAG, event_type], user_id=user_id, limit=50,
+            memory_type=MemoryType.SEMANTIC,
         )
         for mem, _score in existing:
             if (mem.metadata.get("event_type") == event_type
@@ -323,6 +356,9 @@ class CalendarAwareness:
         if extra_metadata:
             metadata.update(extra_metadata)
 
+        embedding = self.embedder.embed(description)
+        self.embedder.update_idf(description)
+
         memory = Memory(
             content=description,
             summary=description,
@@ -330,7 +366,7 @@ class CalendarAwareness:
             user_id=user_id,
             base_strength=0.85,
             decay_rate=0.002,  # Very slow — dates are important
-            embedding=self.embedder.embed(description),
+            embedding=embedding,
             tags={_CALENDAR_TAG, event_type},
             metadata=metadata,
         )
@@ -350,15 +386,20 @@ class CalendarAwareness:
         """Calculate days until a target month/day (within the current year cycle).
 
         Returns 0 if today, positive for future, wraps around year boundary.
+        Uses the current year's actual calendar to handle leap years.
         """
-        # Simple approximation using cumulative days
-        month_days = [0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334]
-
-        current_yday = month_days[current_month - 1] + current_day
-        target_yday = month_days[target_month - 1] + target_day
-
-        diff = target_yday - current_yday
+        import datetime
+        today = datetime.date.today()
+        current_date = datetime.date(today.year, current_month, current_day)
+        try:
+            target_date = datetime.date(today.year, target_month, target_day)
+        except ValueError:
+            target_date = datetime.date(today.year, target_month, min(target_day, 28))
+        diff = (target_date - current_date).days
         if diff < 0:
-            # Wrap to next year
-            diff += 365
+            try:
+                target_date = datetime.date(today.year + 1, target_month, target_day)
+            except ValueError:
+                target_date = datetime.date(today.year + 1, target_month, min(target_day, 28))
+            diff = (target_date - current_date).days
         return diff

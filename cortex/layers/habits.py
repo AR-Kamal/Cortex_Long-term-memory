@@ -296,8 +296,10 @@ class HabitTracker:
 
     def _analyze_topic_time(self, user_id: str) -> dict[str, dict[int, int]]:
         """Build a topic → {hour: count} map from mood snapshots."""
+        from ..types import MemoryType
         results = self.storage.search_by_keywords(
             ["__mood_snapshot__"], user_id=user_id, limit=500,
+            memory_type=MemoryType.SEMANTIC,
         )
 
         topic_hours: dict[str, dict[int, int]] = defaultdict(lambda: defaultdict(int))

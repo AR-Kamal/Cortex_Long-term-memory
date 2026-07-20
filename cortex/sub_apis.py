@@ -226,6 +226,21 @@ class CalendarAPI:
             user_id=self._config.user_id, within_days=within_days,
         )
 
+    def store_event(
+        self,
+        title: str,
+        month: int,
+        day: int,
+        recurring: bool = True,
+        event_type: str = "custom",
+    ) -> Memory | None:
+        """Programmatically store a calendar event."""
+        return self._layer.store_event(
+            title=title, month=month, day=day,
+            user_id=self._config.user_id,
+            recurring=recurring, event_type=event_type,
+        )
+
     def check_anniversary(self) -> dict | None:
         """Check if today is near a milestone anniversary."""
         return self._layer.check_first_anniversary(
@@ -331,11 +346,18 @@ class ProactiveAPI:
     def suggest_for_returning_user(
         self, limit: int = 3, min_absence_hours: float = 24,
     ) -> list[dict]:
-        """Suggest follow-up topics for a returning user."""
+        """Suggest follow-up topics for a returning user.
+
+        Mood-aware: suppresses sensitive memories when mood is declining.
+        """
+        trend = self._mood.get_mood_trend(
+            user_id=self._config.user_id, days=14,
+        )
         return self._proactive.suggest_for_returning_user(
             user_id=self._config.user_id,
             limit=limit,
             min_absence_hours=min_absence_hours,
+            mood_trend=trend.get("trend"),
         )
 
 

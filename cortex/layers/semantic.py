@@ -29,7 +29,12 @@ import time
 
 from ..types import Memory, MemoryType
 from ..protocols import Embedder, StorageBackend
+from ..retrieval.vector_index import vector_search
 from ..utils.text import extract_keywords, text_similarity_quick as text_similarity
+
+_INTERNAL_TAGS = frozenset({
+    "__mood_snapshot__", "__calendar_event__", "__identity__", "__relationship__",
+})
 
 
 class SemanticLayer:
@@ -48,7 +53,8 @@ class SemanticLayer:
         """Store a semantic memory (fact/knowledge).
 
         Semantic memories get lower decay rates and are strongly
-        keyword-indexed for fast lookup.
+        keyword-indexed for fast lookup. Keywords are stored with
+        importance weights so unique terms rank higher than common ones.
         """
         memory.memory_type = MemoryType.SEMANTIC
         memory.decay_rate = 0.01  # Very slow decay — facts persist
@@ -58,9 +64,30 @@ class SemanticLayer:
             memory.embedding = self.embedder.embed(text)
             self.embedder.update_idf(text)
 
-        keywords = extract_keywords(memory.content, top_k=20)
+        keywords = extract_keywords(memory.content, top_k=20, with_weights=True)
         self.storage.store_memory(memory, keywords=keywords)
         return memory
+
+    def pre_embed_batch(self, texts: list[str]) -> list[list[float]]:
+        """Batch-embed fact texts before sequential store_fact() calls.
+
+        Returns embeddings in the same order as texts. The caller
+        sets memory.embedding before calling store()/store_fact()
+        so the per-item embed is skipped. Also updates IDF for each text.
+        Falls back to sequential embed() if the embedder lacks embed_batch.
+        """
+        if not texts:
+            return []
+
+        if hasattr(self.embedder, "embed_batch"):
+            vectors = self.embedder.embed_batch(texts)
+        else:
+            vectors = [self.embedder.embed(t) for t in texts]
+
+        for text in texts:
+            self.embedder.update_idf(text)
+
+        return vectors
 
     def store_fact(
         self,
@@ -69,6 +96,7 @@ class SemanticLayer:
         user_id: str = "default",
         tags: set[str] | None = None,
         base_strength: float = 0.7,
+        embedding: list[float] | None = None,
     ) -> Memory:
         """Store a fact with automatic contradiction detection.
 
@@ -76,12 +104,10 @@ class SemanticLayer:
         the old fact is superseded (marked, not deleted) and this fact
         becomes the current belief.
 
-        Usage:
-            semantic.store_fact("User's name is Alex", category="identity")
-            semantic.store_fact("Favorite color is blue", category="preferences")
-            # Later:
-            semantic.store_fact("Favorite color is green", category="preferences")
-            # → "blue" fact is superseded, "green" is current
+        Args:
+            embedding: Pre-computed embedding from pre_embed_batch().
+                       Skips per-item embed() in both store() and
+                       _detect_and_supersede() when provided.
         """
         memory = Memory(
             content=fact,
@@ -91,6 +117,7 @@ class SemanticLayer:
             base_strength=base_strength,
             decay_rate=0.01,
             tags=tags or set(),
+            embedding=embedding,
         )
         if category:
             memory.tags.add(category)
@@ -98,7 +125,8 @@ class SemanticLayer:
 
         # Check for contradictions with existing facts
         superseded = self._detect_and_supersede(
-            new_fact=fact, category=category, user_id=user_id, new_memory_id=memory.id,
+            new_fact=fact, category=category, user_id=user_id,
+            new_memory_id=memory.id, embedding=embedding,
         )
         if superseded:
             memory.metadata["supersedes"] = [m.id for m in superseded]
@@ -111,6 +139,7 @@ class SemanticLayer:
         category: str,
         user_id: str,
         new_memory_id: str,
+        embedding: list[float] | None = None,
     ) -> list[Memory]:
         """Detect if a new fact contradicts existing facts.
 
@@ -133,39 +162,32 @@ class SemanticLayer:
         if not existing:
             return []
 
-        new_embedding = self.embedder.embed(new_fact)
-        superseded = []
+        new_embedding = embedding or self.embedder.embed(new_fact)
+        superseded: list[Memory] = []
 
         for old_mem in existing:
-            # Skip already-superseded facts
             if old_mem.metadata.get("superseded"):
                 continue
 
             if not old_mem.embedding:
                 continue
 
-            # Check embedding similarity (are they about the same subject?)
-            # Threshold is lower than normal because category match already
-            # confirms topic overlap — we just need the embeddings to confirm
-            # they're about the same specific subject within that category.
             emb_sim = self.embedder.similarity(new_embedding, old_mem.embedding)
-            if emb_sim < 0.3:
-                continue  # Different subjects entirely
+            if emb_sim < 0.7:
+                continue
 
-            # Check text similarity (are they saying the same thing?)
             txt_sim = text_similarity(new_fact.lower(), old_mem.content.lower())
 
-            # Similar subject + different wording = belief update
-            # Very similar text = duplicate (handled by deduplication)
-            if emb_sim > 0.3 and txt_sim < 0.8:
-                # This is a belief update — supersede the old fact
+            # High embedding similarity + different text = same subject, different claim
+            if txt_sim < 0.8:
                 old_mem.metadata["superseded"] = True
                 old_mem.metadata["superseded_by"] = new_memory_id
                 old_mem.metadata["superseded_at"] = time.time()
-                # Lower the old fact's strength so it sinks in retrieval
                 old_mem.base_strength = max(0.1, old_mem.base_strength * 0.3)
-                self.storage.update_memory(old_mem)
                 superseded.append(old_mem)
+
+        if superseded:
+            self.storage.update_memories_batch(superseded)
 
         return superseded
 
@@ -199,21 +221,20 @@ class SemanticLayer:
         limit: int = 15,
     ) -> list[tuple[Memory, float]]:
         """Search semantic memories by content relevance."""
-        query_embedding = self.embedder.embed(query)
-        all_embeddings = self.storage.get_all_embeddings(
-            user_id=user_id, memory_type=MemoryType.SEMANTIC
+        # Seed by RANK (top-K most similar), not by an absolute cosine floor —
+        # see EpisodicLayer.search_by_content for the rationale. A 0.1 floor
+        # discards the builtin embedder's (compressed) true semantic matches.
+        vector_scores = vector_search(
+            self.storage, self.embedder, query,
+            user_id=user_id, memory_type=MemoryType.SEMANTIC,
+            limit=limit * 3, threshold=0.01,
         )
 
-        vector_scores: dict[str, float] = {}
-        for mem_id, emb in all_embeddings:
-            sim = self.embedder.similarity(query_embedding, emb)
-            if sim > 0.1:
-                vector_scores[mem_id] = sim
-
-        # Keyword search
+        # Keyword search (type-filtered to avoid cross-contamination)
         keywords = extract_keywords(query, top_k=10)
         keyword_results = self.storage.search_by_keywords(
-            keywords, user_id=user_id, limit=limit * 2
+            keywords, user_id=user_id, limit=limit * 2,
+            memory_type=MemoryType.SEMANTIC,
         )
         keyword_scores = {mem.id: score for mem, score in keyword_results}
 
@@ -228,10 +249,14 @@ class SemanticLayer:
 
         fused.sort(key=lambda x: x[1], reverse=True)
 
+        top_fused = fused[:limit]
+        memories_batch = self.storage.get_memories_batch(
+            [mid for mid, _ in top_fused],
+        )
         results = []
-        for mem_id, score in fused[:limit]:
-            mem = self.storage.get_memory(mem_id)
-            if mem and mem.memory_type == MemoryType.SEMANTIC:
+        for mem_id, score in top_fused:
+            mem = memories_batch.get(mem_id)
+            if mem:
                 results.append((mem, score))
 
         return results
@@ -240,14 +265,22 @@ class SemanticLayer:
         self, category: str, user_id: str = "default", limit: int = 20
     ) -> list[Memory]:
         """Get all semantic memories in a category."""
-        all_semantic = self.storage.get_memories_by_type(
-            MemoryType.SEMANTIC, user_id=user_id, limit=500
-        )
-        matching = [
-            m for m in all_semantic
-            if category in m.tags or m.metadata.get("category") == category
-        ]
-        return matching[:limit]
+        if hasattr(self.storage, "search_by_tags"):
+            candidates = self.storage.search_by_tags(
+                [category], user_id=user_id, limit=limit * 2,
+            )
+        else:
+            candidates = [
+                mem for mem, _score in self.storage.search_by_keywords(
+                    [category], user_id=user_id, limit=limit * 3,
+                )
+            ]
+        return [
+            mem for mem in candidates
+            if (mem.memory_type == MemoryType.SEMANTIC
+                and (category in mem.tags
+                     or mem.metadata.get("category") == category))
+        ][:limit]
 
     def get_user_profile(self, user_id: str = "default") -> dict[str, list[str]]:
         """Build a structured user profile from semantic memories.
@@ -262,8 +295,11 @@ class SemanticLayer:
 
         profile: dict[str, list[str]] = {}
         for fact in all_facts:
-            # Skip superseded beliefs — only show current
             if fact.metadata.get("superseded"):
+                continue
+            if fact.tags & _INTERNAL_TAGS:
+                continue
+            if fact.metadata.get("relationship_entry"):
                 continue
             category = fact.metadata.get("category", "general")
             if category not in profile:
@@ -276,37 +312,71 @@ class SemanticLayer:
         """Remove duplicate or near-duplicate semantic memories.
 
         When consolidation creates a fact that already exists,
-        keep the stronger one and merge tags.
+        keep the stronger one and merge tags. Pre-groups by category
+        so facts in different categories skip the O(n^2) comparison.
         """
-        all_facts = self.storage.get_memories_by_type(
+        all_semantic = self.storage.get_memories_by_type(
             MemoryType.SEMANTIC, user_id=user_id, limit=1000
         )
+        all_facts = [
+            m for m in all_semantic
+            if not (m.tags & _INTERNAL_TAGS) and not m.metadata.get("identity")
+        ]
 
-        to_delete = set()
-        for i, mem_a in enumerate(all_facts):
-            if mem_a.id in to_delete or not mem_a.embedding:
-                continue
-            for j in range(i + 1, len(all_facts)):
-                mem_b = all_facts[j]
-                if mem_b.id in to_delete or not mem_b.embedding:
+        # Group by category — duplicates can only exist within the same category
+        from collections import defaultdict
+        by_category: dict[str, list[Memory]] = defaultdict(list)
+        for m in all_facts:
+            cat = m.metadata.get("category", "general")
+            by_category[cat].append(m)
+
+        to_delete: set[str] = set()
+        to_update: dict[str, Memory] = {}
+        redirect_map: dict[str, str] = {}
+
+        for group in by_category.values():
+            for i, mem_a in enumerate(group):
+                if mem_a.id in to_delete or not mem_a.embedding:
                     continue
+                for j in range(i + 1, len(group)):
+                    mem_b = group[j]
+                    if mem_b.id in to_delete or not mem_b.embedding:
+                        continue
 
-                sim = self.embedder.similarity(mem_a.embedding, mem_b.embedding)
-                if sim > threshold:
-                    # Keep the one with higher strength, absorb the other's tags
-                    if mem_a.current_strength >= mem_b.current_strength:
-                        mem_a.tags |= mem_b.tags
-                        mem_a.access_count += mem_b.access_count
-                        self.storage.update_memory(mem_a)
-                        to_delete.add(mem_b.id)
-                    else:
-                        mem_b.tags |= mem_a.tags
-                        mem_b.access_count += mem_a.access_count
-                        self.storage.update_memory(mem_b)
-                        to_delete.add(mem_a.id)
-                        break
+                    sim = self.embedder.similarity(mem_a.embedding, mem_b.embedding)
+                    if sim > threshold:
+                        if mem_a.current_strength >= mem_b.current_strength:
+                            mem_a.tags |= mem_b.tags
+                            mem_a.access_count += mem_b.access_count
+                            to_update[mem_a.id] = mem_a
+                            to_delete.add(mem_b.id)
+                            redirect_map[mem_b.id] = mem_a.id
+                        else:
+                            mem_b.tags |= mem_a.tags
+                            mem_b.access_count += mem_a.access_count
+                            to_update[mem_b.id] = mem_b
+                            to_delete.add(mem_a.id)
+                            redirect_map[mem_a.id] = mem_b.id
+                            break
 
-        for mid in to_delete:
-            self.storage.delete_memory(mid)
+        # Redirect associations from deleted memories to survivors
+        # before cascade-delete destroys them
+        for dead_id, survivor_id in redirect_map.items():
+            assocs = self.storage.get_associations(dead_id)
+            redirected = []
+            for assoc in assocs:
+                if assoc.source_id == dead_id:
+                    assoc.source_id = survivor_id
+                if assoc.target_id == dead_id:
+                    assoc.target_id = survivor_id
+                if assoc.source_id != assoc.target_id:
+                    redirected.append(assoc)
+            if redirected:
+                self.storage.store_associations_batch(redirected)
+
+        if to_update:
+            self.storage.update_memories_batch(list(to_update.values()))
+        if to_delete:
+            self.storage.delete_memories_batch(list(to_delete))
 
         return len(to_delete)

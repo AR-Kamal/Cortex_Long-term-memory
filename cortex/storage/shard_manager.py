@@ -23,6 +23,7 @@ Layout on disk:
 
 from __future__ import annotations
 
+import hashlib
 import time
 import threading
 from collections import OrderedDict
@@ -65,6 +66,10 @@ class ShardManager:
         Moves the user to the front of the LRU pool.
         Evicts least-recently-used connections if pool is full.
         """
+        if not user_id or not user_id.strip():
+            raise ValueError("user_id must be a non-empty string")
+        if len(user_id) > 256:
+            raise ValueError("user_id exceeds maximum length of 256 characters")
         with self._lock:
             if user_id in self._pool:
                 self._pool.move_to_end(user_id)
@@ -84,6 +89,11 @@ class ShardManager:
                 wal_mode=self.wal_mode,
                 max_cache_embeddings=self.max_cache_embeddings,
             )
+
+            # Store original user_id for reverse lookup in list_users()
+            uid_file = db_path.parent / ".user_id"
+            if not uid_file.exists():
+                uid_file.write_text(user_id, encoding="utf-8")
 
             self._pool[user_id] = _ShardEntry(
                 backend=backend,
@@ -106,8 +116,8 @@ class ShardManager:
         self.close_user(user_id)
         db_path = self._user_db_path(user_id)
 
-        # Remove DB file and WAL/SHM journal files
-        for path in [db_path, db_path.parent / "cortex.db-wal", db_path.parent / "cortex.db-shm"]:
+        # Remove DB file, WAL/SHM journal files, and user_id metadata
+        for path in [db_path, db_path.parent / "cortex.db-wal", db_path.parent / "cortex.db-shm", db_path.parent / ".user_id"]:
             if path.exists():
                 path.unlink()
 
@@ -117,13 +127,40 @@ class ShardManager:
             user_dir.rmdir()
 
     def list_users(self) -> list[str]:
-        """List all user IDs that have stored data on disk."""
+        """List all user IDs that have stored data on disk.
+
+        Reads the original user_id from the .user_id metadata file
+        stored alongside each cortex.db. Falls back to the directory
+        name for shards created before this feature existed.
+
+        Tolerates concurrent delete_user_data(): if a shard disappears
+        mid-scan, it's skipped rather than raising FileNotFoundError.
+        """
         users = []
-        if self.data_dir.exists():
-            for child in sorted(self.data_dir.iterdir()):
-                if child.is_dir() and (child / "cortex.db").exists():
+        if not self.data_dir.exists():
+            return users
+        try:
+            children = sorted(self.data_dir.iterdir())
+        except FileNotFoundError:
+            return users
+        for child in children:
+            try:
+                if not (child.is_dir() and (child / "cortex.db").exists()):
+                    continue
+                uid_file = child / ".user_id"
+                if uid_file.exists():
+                    users.append(uid_file.read_text(encoding="utf-8").strip())
+                else:
                     users.append(child.name)
+            except (FileNotFoundError, OSError):
+                # Shard was deleted between iterdir() and our read.
+                continue
         return users
+
+    def active_user_ids(self) -> set[str]:
+        """Return the set of user_ids with currently open connections."""
+        with self._lock:
+            return set(self._pool.keys())
 
     def close_idle(self) -> int:
         """Close connections idle longer than idle_timeout. Returns count closed."""
@@ -151,26 +188,51 @@ class ShardManager:
         """Get disk usage in bytes per user.
 
         Useful for monitoring growth and planning capacity.
+        Uses the original user_id from .user_id metadata when available.
         """
-        usage = {}
-        if self.data_dir.exists():
-            for child in self.data_dir.iterdir():
-                if child.is_dir():
-                    db_file = child / "cortex.db"
-                    if db_file.exists():
-                        total = db_file.stat().st_size
-                        # Include WAL file if present
-                        wal_file = child / "cortex.db-wal"
-                        if wal_file.exists():
-                            total += wal_file.stat().st_size
-                        usage[child.name] = total
+        usage: dict[str, int] = {}
+        if not self.data_dir.exists():
+            return usage
+        try:
+            children = list(self.data_dir.iterdir())
+        except FileNotFoundError:
+            return usage
+        for child in children:
+            try:
+                if not child.is_dir():
+                    continue
+                db_file = child / "cortex.db"
+                if not db_file.exists():
+                    continue
+                total = db_file.stat().st_size
+                wal_file = child / "cortex.db-wal"
+                if wal_file.exists():
+                    total += wal_file.stat().st_size
+                uid_file = child / ".user_id"
+                if uid_file.exists():
+                    key = uid_file.read_text(encoding="utf-8").strip()
+                else:
+                    key = child.name
+                usage[key] = total
+            except (FileNotFoundError, OSError):
+                # Shard was deleted mid-scan; skip.
+                continue
         return usage
 
     # === Internal ===
 
     def _user_db_path(self, user_id: str) -> Path:
-        """Filesystem path for a user's database."""
-        safe_id = "".join(c if c.isalnum() or c in "-_" else "_" for c in user_id)
+        """Filesystem path for a user's database.
+
+        Sanitizes the user_id for filesystem safety and appends a short
+        hash suffix to prevent collisions when different characters map
+        to the same sanitized form (e.g. "user.1" vs "user_1").
+        """
+        safe_chars = "".join(
+            c if c.isalnum() or c in "-_" else "_" for c in user_id
+        )
+        uid_hash = hashlib.sha256(user_id.encode("utf-8")).hexdigest()[:8]
+        safe_id = f"{safe_chars}_{uid_hash}"
         return self.data_dir / safe_id / "cortex.db"
 
     def _evict_oldest(self) -> None:

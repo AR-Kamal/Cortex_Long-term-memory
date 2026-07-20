@@ -12,7 +12,6 @@ that holds ~7 items and decides what gets encoded into long-term storage.
 from __future__ import annotations
 
 import time
-from typing import Optional
 
 from ..types import ConversationTurn, EmotionalState, Memory, MemoryType
 from ..importance import ImportanceScorer, ImportanceResult
@@ -30,13 +29,22 @@ class SensoryBuffer:
     - Track the emotional arc of the conversation
     """
 
-    def __init__(self, max_size: int = 50, summary_threshold: int = 20) -> None:
+    def __init__(
+        self,
+        max_size: int = 50,
+        summary_threshold: int = 20,
+        default_decay_rate: float = 0.05,
+        reinforcement_bonus: float = 0.1,
+    ) -> None:
         self.max_size = max_size
         self.summary_threshold = summary_threshold
+        self._default_decay_rate = default_decay_rate
+        self._reinforcement_bonus = reinforcement_bonus
         self._buffer: list[ConversationTurn] = []
         self._session_id: str = ""
         self._summaries: list[str] = []
         self._emotional_arc: list[EmotionalState] = []
+        self._session_contents: list[str] = []
         self._importance_scorer = ImportanceScorer()
         self._noise_count: int = 0  # Track filtered messages for stats
 
@@ -44,14 +52,23 @@ class SensoryBuffer:
     def current_session_id(self) -> str:
         return self._session_id
 
+    @property
+    def buffer_size(self) -> int:
+        return len(self._buffer)
+
+    def get_buffered_turns(self) -> list[ConversationTurn]:
+        """Return a copy of the current buffer contents."""
+        return list(self._buffer)
+
     def start_session(self, session_id: str) -> None:
         """Begin a new conversation session."""
         self._buffer.clear()
         self._summaries.clear()
         self._emotional_arc.clear()
+        self._session_contents.clear()
         self._session_id = session_id
 
-    def add_turn(self, turn: ConversationTurn) -> Optional[Memory]:
+    def add_turn(self, turn: ConversationTurn) -> Memory | None:
         """Add a conversation turn to the buffer.
 
         Returns a Memory if the buffer decides this turn is worth
@@ -82,6 +99,7 @@ class SensoryBuffer:
 
         self._buffer.append(turn)
         self._emotional_arc.append(turn.emotion)
+        self._session_contents.append(turn.content)
 
         # If buffer is too full, summarize older turns
         if len(self._buffer) > self.max_size:
@@ -89,6 +107,7 @@ class SensoryBuffer:
 
         # High importance: immediate encoding with boosted strength
         if importance.score >= 0.7:
+            turn.metadata["immediate_encode"] = True
             mem = self._turn_to_memory(turn)
             mem.base_strength = importance.suggested_strength
             mem.metadata["immediate_encode"] = True
@@ -116,6 +135,14 @@ class SensoryBuffer:
         for turn in self._buffer:
             parts.append(f"{turn.role}: {turn.content}")
         return "\n".join(parts)
+
+    def get_emotional_arc(self) -> list[EmotionalState]:
+        """Get all emotional states from this session (including flushed turns)."""
+        return list(self._emotional_arc)
+
+    def get_session_contents(self) -> list[str]:
+        """Get all non-noise turn contents from this session (including flushed turns)."""
+        return list(self._session_contents)
 
     def get_emotional_trajectory(self) -> EmotionalState:
         """Get the overall emotional state of the conversation.
@@ -145,13 +172,16 @@ class SensoryBuffer:
         """Convert all buffered turns into memories.
 
         Called at end of session to ensure nothing is lost.
+        Skips turns that were already immediately encoded during
+        store_message() to avoid creating duplicate individual memories
+        in short sessions (< 3 turns).
         """
         memories = []
 
         if len(self._buffer) < 3:
-            # Too few turns, store each individually
             for turn in self._buffer:
-                memories.append(self._turn_to_memory(turn))
+                if not turn.metadata.get("immediate_encode"):
+                    memories.append(self._turn_to_memory(turn))
         else:
             # Group turns into conversation segments
             segments = self._segment_conversation()
@@ -205,18 +235,22 @@ class SensoryBuffer:
         if len(self._buffer) <= 4:
             return [self._buffer]
 
+        # Pre-compute keywords once per turn to avoid redundant extraction
+        kw_cache = [
+            set(extract_keywords(t.content, top_k=5)) for t in self._buffer
+        ]
+
         segments: list[list[ConversationTurn]] = []
         current_segment: list[ConversationTurn] = [self._buffer[0]]
 
         for i in range(1, len(self._buffer)):
-            prev_kw = set(extract_keywords(self._buffer[i - 1].content, top_k=5))
-            curr_kw = set(extract_keywords(self._buffer[i].content, top_k=5))
+            prev_kw = kw_cache[i - 1]
+            curr_kw = kw_cache[i]
 
-            # Low overlap = topic shift
             if prev_kw and curr_kw:
                 overlap = len(prev_kw & curr_kw) / max(len(prev_kw | curr_kw), 1)
             else:
-                overlap = 0.5  # Default to same topic if keywords unavailable
+                overlap = 0.5
 
             if overlap < 0.15 and len(current_segment) >= 2:
                 segments.append(current_segment)
@@ -225,7 +259,10 @@ class SensoryBuffer:
                 current_segment.append(self._buffer[i])
 
         if current_segment:
-            segments.append(current_segment)
+            if len(current_segment) == 1 and segments:
+                segments[-1].extend(current_segment)
+            else:
+                segments.append(current_segment)
 
         return segments
 
@@ -246,23 +283,67 @@ class SensoryBuffer:
             emotion=turn.emotion,
             session_id=turn.session_id,
             base_strength=base_strength,
+            decay_rate=self._default_decay_rate,
+            reinforcement_bonus=self._reinforcement_bonus,
             tags=set(extract_keywords(turn.content, top_k=5)),
             metadata=turn.metadata,
         )
 
     def _segment_to_memory(self, turns: list[ConversationTurn]) -> Memory:
-        """Convert a conversation segment into a single Memory."""
+        """Convert a conversation segment into a single Memory.
+
+        Preserves emotional arc metadata (peak, range, direction) so
+        retrieval can distinguish a segment where the user went from
+        angry to calm vs one that stayed neutral.
+        """
         full_text = "\n".join(f"{t.role}: {t.content}" for t in turns)
         summary = compress_text(full_text, max_length=200)
 
         # Aggregate emotional state
-        avg_valence = sum(t.emotion.valence for t in turns) / len(turns)
-        avg_arousal = sum(t.emotion.arousal for t in turns) / len(turns)
+        valences = [t.emotion.valence for t in turns]
+        arousals = [t.emotion.arousal for t in turns]
+        avg_valence = sum(valences) / len(valences)
+        avg_arousal = sum(arousals) / len(arousals)
+
+        # Emotional arc metadata
+        peak_intensity = max(t.emotion.intensity() for t in turns)
+        valence_range = max(valences) - min(valences)
+        valence_direction = valences[-1] - valences[0] if len(valences) >= 2 else 0.0
 
         # Merge tags
         all_tags: set[str] = set()
         for t in turns:
             all_tags.update(extract_keywords(t.content, top_k=3))
+
+        # Blend emotional and importance signals for base_strength
+        importance_scores = [t.metadata.get("importance", 0.0) for t in turns]
+        max_importance = max(importance_scores) if importance_scores else 0.0
+        base_strength = 0.4 + 0.15 * abs(avg_valence) + 0.25 * max_importance
+
+        metadata: dict = {}
+        if peak_intensity > 0.3 or valence_range > 0.3:
+            metadata["emotional_arc"] = {
+                "peak_intensity": round(peak_intensity, 3),
+                "valence_range": round(valence_range, 3),
+                "direction": round(valence_direction, 3),
+            }
+
+        # Inherit importance_signals from constituent turns so rapport
+        # depth filtering works on segment memories (not just single turns)
+        all_signals: list[str] = []
+        for t in turns:
+            all_signals.extend(t.metadata.get("importance_signals", []))
+        if all_signals:
+            metadata["importance_signals"] = list(dict.fromkeys(all_signals))
+
+        # Inherit sensitive flag if any constituent turn was sensitive
+        if any(t.metadata.get("sensitive") for t in turns):
+            metadata["sensitive"] = True
+            sensitive_topics: list[str] = []
+            for t in turns:
+                sensitive_topics.extend(t.metadata.get("sensitive_topics", []))
+            if sensitive_topics:
+                metadata["sensitive_topics"] = list(dict.fromkeys(sensitive_topics))
 
         return Memory(
             content=full_text,
@@ -271,6 +352,9 @@ class SensoryBuffer:
             created_at=turns[0].timestamp,
             emotion=EmotionalState(valence=avg_valence, arousal=avg_arousal),
             session_id=turns[0].session_id if turns else "",
-            base_strength=0.4 + 0.2 * abs(avg_valence),
+            base_strength=base_strength,
+            decay_rate=self._default_decay_rate,
+            reinforcement_bonus=self._reinforcement_bonus,
             tags=all_tags,
+            metadata=metadata,
         )

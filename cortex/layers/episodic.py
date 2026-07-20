@@ -18,10 +18,9 @@ For an entertainment AI, episodic memories are things like:
 
 from __future__ import annotations
 
-from typing import Optional
-
 from ..types import Memory, MemoryType, EmotionalState
 from ..protocols import Embedder, StorageBackend
+from ..retrieval.vector_index import vector_search
 from ..utils.text import extract_keywords
 
 
@@ -52,6 +51,32 @@ class EpisodicLayer:
         self.storage.store_memory(memory, keywords=keywords)
         return memory
 
+    def pre_embed_batch(self, memories: list[Memory]) -> None:
+        """Batch-embed memories that lack embeddings.
+
+        Call before a loop of store() calls. Each memory gets its
+        embedding set in place so store() skips the per-item embed.
+        Falls back to sequential embed() if the embedder lacks embed_batch.
+        """
+        to_embed: list[tuple[int, str]] = []
+        for i, mem in enumerate(memories):
+            if not mem.embedding:
+                to_embed.append((i, mem.summary or mem.content))
+
+        if not to_embed:
+            return
+
+        texts = [t for _, t in to_embed]
+
+        if hasattr(self.embedder, "embed_batch"):
+            vectors = self.embedder.embed_batch(texts)
+        else:
+            vectors = [self.embedder.embed(t) for t in texts]
+
+        for (idx, text), vec in zip(to_embed, vectors):
+            memories[idx].embedding = vec
+            self.embedder.update_idf(text)
+
     def search_by_content(
         self,
         query: str,
@@ -63,22 +88,22 @@ class EpisodicLayer:
         Uses both vector similarity and keyword matching,
         then fuses the scores.
         """
-        # Vector search
-        query_embedding = self.embedder.embed(query)
-        all_embeddings = self.storage.get_all_embeddings(
-            user_id=user_id, memory_type=MemoryType.EPISODIC
+        # Seed by RANK (top-K most similar), not by an absolute cosine floor.
+        # The builtin spectral-hash embedder compresses even strong semantic
+        # matches into ~0.05-0.3, so a 0.1 floor (tuned for transformer-scale
+        # cosines) silently drops true matches before they can be ranked.
+        # A tiny floor only filters orthogonal noise; `limit` does the gating.
+        vector_scores = vector_search(
+            self.storage, self.embedder, query,
+            user_id=user_id, memory_type=MemoryType.EPISODIC,
+            limit=limit * 3, threshold=0.01,
         )
 
-        vector_scores: dict[str, float] = {}
-        for mem_id, emb in all_embeddings:
-            sim = self.embedder.similarity(query_embedding, emb)
-            if sim > 0.1:
-                vector_scores[mem_id] = sim
-
-        # Keyword search
+        # Keyword search (type-filtered to avoid cross-contamination)
         keywords = extract_keywords(query, top_k=10)
         keyword_results = self.storage.search_by_keywords(
-            keywords, user_id=user_id, limit=limit * 2
+            keywords, user_id=user_id, limit=limit * 2,
+            memory_type=MemoryType.EPISODIC,
         )
         keyword_scores = {mem.id: score for mem, score in keyword_results}
 
@@ -93,10 +118,14 @@ class EpisodicLayer:
 
         fused.sort(key=lambda x: x[1], reverse=True)
 
-        # Load full memory objects for top results
+        # Batch-fetch full memory objects for top results
+        top_fused = fused[:limit]
+        memories_batch = self.storage.get_memories_batch(
+            [mid for mid, _ in top_fused],
+        )
         results = []
-        for mem_id, score in fused[:limit]:
-            mem = self.storage.get_memory(mem_id)
+        for mem_id, score in top_fused:
+            mem = memories_batch.get(mem_id)
             if mem:
                 results.append((mem, score))
 
@@ -124,10 +153,21 @@ class EpisodicLayer:
 
         Useful for empathy ("I remember you felt this way before")
         and mood-appropriate recall.
+        Pre-filters by valence range when the storage backend supports it.
         """
-        all_memories = self.storage.get_memories_by_type(
-            MemoryType.EPISODIC, user_id=user_id, limit=200
-        )
+        margin = 0.6
+        valence_range = (target_emotion.valence - margin, target_emotion.valence + margin)
+        if hasattr(self.storage, "get_emotional_memories_filtered"):
+            all_memories = self.storage.get_emotional_memories_filtered(
+                user_id=user_id,
+                memory_type="EPISODIC",
+                valence_range=valence_range,
+                limit=200,
+            )
+        else:
+            all_memories = self.storage.get_memories_by_type(
+                MemoryType.EPISODIC, user_id=user_id, limit=200
+            )
 
         scored = []
         for mem in all_memories:

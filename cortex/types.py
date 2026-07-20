@@ -13,7 +13,7 @@ import uuid
 import math
 from dataclasses import dataclass, field
 from enum import Enum, auto
-from typing import Any, Optional
+from typing import Any
 
 
 class MemoryType(Enum):
@@ -21,7 +21,6 @@ class MemoryType(Enum):
     EPISODIC = auto()    # Specific events/conversations (hippocampus)
     SEMANTIC = auto()    # Facts and knowledge (neocortex)
     EMOTIONAL = auto()   # Emotional associations (amygdala)
-    PROCEDURAL = auto()  # Interaction patterns (basal ganglia)
 
 
 class AssociationType(Enum):
@@ -53,19 +52,30 @@ class EmotionalState:
     Valence: -1 (negative) to +1 (positive)
     Arousal: 0 (calm) to 1 (intense)
     Tone: discrete category for fast filtering
+
+    Values are clamped to their valid ranges on construction.
     """
     valence: float = 0.0
     arousal: float = 0.0
     tone: EmotionalTone = EmotionalTone.NEUTRAL
 
+    def __post_init__(self) -> None:
+        self.valence = max(-1.0, min(1.0, self.valence))
+        self.arousal = max(0.0, min(1.0, self.arousal))
+
     def intensity(self) -> float:
-        """How emotionally charged is this state."""
-        return abs(self.valence) * self.arousal
+        """How emotionally charged is this state.
+
+        Uses Euclidean distance from the neutral origin in valence-arousal
+        space so that high-arousal states with neutral valence (e.g. pure
+        surprise/shock) still register as intense.
+        """
+        return math.sqrt(self.valence ** 2 + self.arousal ** 2) / math.sqrt(2)
 
     def similarity(self, other: EmotionalState) -> float:
         """Emotional similarity between two states."""
         v_diff = abs(self.valence - other.valence) / 2.0
-        a_diff = abs(self.arousal - other.arousal)
+        a_diff = abs(self.arousal - other.arousal) / 2.0
         dist = math.sqrt(v_diff ** 2 + a_diff ** 2) / math.sqrt(2)
         return 1.0 - dist
 
@@ -96,7 +106,7 @@ class Memory:
     emotion: EmotionalState = field(default_factory=EmotionalState)
 
     # Embedding vector (set by the embedding system)
-    embedding: Optional[list[float]] = None
+    embedding: list[float] | None = None
 
     # Context
     session_id: str = ""
@@ -112,20 +122,20 @@ class Memory:
 
         Based on the ACT-R memory model: strength decays logarithmically
         with time but is reinforced by each access.
+        Cached for 1 second to avoid redundant recomputation during
+        batch operations like deduplication.
         """
-        days_since_creation = (time.time() - self.created_at) / 86400
-        days_since_access = (time.time() - self.last_accessed) / 86400
+        now = time.time()
+        cached = getattr(self, '_strength_cache', None)
+        if cached is not None and (now - cached[1]) < 1.0:
+            return cached[0]
 
-        # Base decay (logarithmic, not linear — memories don't vanish suddenly)
+        days_since_creation = (now - self.created_at) / 86400
+        days_since_access = (now - self.last_accessed) / 86400
+
         decay = self.decay_rate * math.log1p(days_since_creation)
-
-        # Reinforcement from access (diminishing returns)
         reinforcement = self.reinforcement_bonus * math.log1p(self.access_count)
-
-        # Recency boost (exponential decay since last access)
         recency = 0.2 * math.exp(-0.5 * days_since_access)
-
-        # Emotional memories are more persistent (flashbulb memory effect)
         emotional_persistence = 0.15 * self.emotion.intensity()
 
         strength = (
@@ -135,12 +145,21 @@ class Memory:
             + recency
             + emotional_persistence
         )
-        return max(0.0, min(1.0, strength))
+        result = max(0.0, min(1.0, strength))
+        self._strength_cache = (result, now)
+        return result
 
     def reinforce(self) -> None:
-        """Called when this memory is accessed/retrieved."""
+        """Called when this memory is accessed/retrieved.
+
+        Frequently accessed memories gradually decay slower, creating
+        a self-organizing system where important memories persist.
+        Floor at 0.01 to prevent memories from becoming immortal.
+        """
         self.access_count += 1
         self.last_accessed = time.time()
+        self.decay_rate = max(0.01, self.decay_rate * 0.95)
+        self._strength_cache = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -204,11 +223,6 @@ class Association:
     strength: float = 0.5  # 0-1
     created_at: float = field(default_factory=time.time)
     metadata: dict[str, Any] = field(default_factory=dict)
-
-    def decay(self, factor: float = 0.01) -> None:
-        """Associations also weaken over time if not reinforced."""
-        days = (time.time() - self.created_at) / 86400
-        self.strength = max(0.0, self.strength - factor * math.log1p(days))
 
     def reinforce(self, amount: float = 0.05) -> None:
         self.strength = min(1.0, self.strength + amount)

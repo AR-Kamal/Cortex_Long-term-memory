@@ -39,6 +39,8 @@ class BuiltinEmbedder:
     initialization instant instead of ~2 seconds.
     """
 
+    _MAX_IDF_TOKENS = 100_000
+
     def __init__(
         self,
         dimensions: int = 256,
@@ -99,11 +101,20 @@ class BuiltinEmbedder:
         """Update document frequency statistics for better IDF weighting.
 
         Call this for each document you add to improve embedding quality.
+        Prunes rare tokens when the vocabulary exceeds _MAX_IDF_TOKENS.
         """
         tokens = set(self._tokenize(text))
         self._doc_count += 1
         for token in tokens:
             self._token_doc_freq[token] = self._token_doc_freq.get(token, 0) + 1
+
+        if len(self._token_doc_freq) > self._MAX_IDF_TOKENS:
+            # Keep the most frequent tokens (they contribute most to IDF)
+            keep = self._MAX_IDF_TOKENS * 3 // 4
+            by_freq = sorted(
+                self._token_doc_freq.items(), key=lambda kv: kv[1], reverse=True,
+            )
+            self._token_doc_freq = dict(by_freq[:keep])
 
     def get_idf_state(self) -> dict[str, Any]:
         """Serialize IDF statistics for persistence.

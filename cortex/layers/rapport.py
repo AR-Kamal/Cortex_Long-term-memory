@@ -109,13 +109,26 @@ class RapportTracker:
     how familiar vs. formal to be with each user.
 
     This is computed on-demand from existing data — no extra storage.
+    Results are cached per-session since rapport changes at session
+    granularity, not per-message.
     """
 
     def __init__(self, storage: StorageBackend) -> None:
         self.storage = storage
+        self._cache: dict[str, dict] = {}
+
+    def invalidate_cache(self, user_id: str | None = None) -> None:
+        """Clear cached rapport results. Call on session boundaries."""
+        if user_id is None:
+            self._cache.clear()
+        else:
+            self._cache.pop(user_id, None)
 
     def assess_rapport(self, user_id: str = "default") -> dict:
         """Run a full rapport assessment for a user.
+
+        Results are cached per user_id since rapport changes at session
+        granularity. Call invalidate_cache() on session boundaries.
 
         Returns:
         - score: overall rapport (0.0 to 1.0)
@@ -124,9 +137,12 @@ class RapportTracker:
         - detail: human-readable description
         - guidance: how the AI should calibrate its tone
         """
-        sessions = self.storage.get_session_history(user_id=user_id, limit=500)
+        if user_id in self._cache:
+            return self._cache[user_id]
+
+        sessions = self.storage.get_session_history(user_id=user_id, limit=200)
         all_memories = self.storage.get_recent_memories(
-            user_id=user_id, limit=500,
+            user_id=user_id, limit=300,
         )
 
         if not sessions:
@@ -157,11 +173,15 @@ class RapportTracker:
             frequency_score = 0.1
 
         # Component 4: Emotional openness (0-1)
-        emotional_memories = self.storage.get_memories_by_type(
-            MemoryType.EMOTIONAL, user_id=user_id, limit=500,
-        )
-        if emotional_memories:
-            # Sharing negative emotions = high trust signal
+        # Use count query first to avoid deserializing hundreds of memories
+        # when there are few emotional memories
+        emo_counts = self.storage.count_memories(user_id=user_id)
+        emo_total = emo_counts.get("EMOTIONAL", 0)
+        if emo_total > 0:
+            emotional_memories = self.storage.get_memories_by_type(
+                MemoryType.EMOTIONAL, user_id=user_id,
+                limit=min(emo_total, 200),
+            )
             negative = sum(1 for m in emotional_memories if m.emotion and m.emotion.valence < -0.2)
             total = len(emotional_memories)
             openness_score = min(1.0, (negative / max(total, 1)) * 2 + total / 50)
@@ -196,7 +216,7 @@ class RapportTracker:
         # Generate guidance
         guidance = self._generate_guidance(level, depth_distribution)
 
-        return {
+        result = {
             "score": round(score, 3),
             "level": level,
             "components": {
@@ -214,6 +234,8 @@ class RapportTracker:
             "detail": self._describe_rapport(level, score, len(sessions)),
             "guidance": guidance,
         }
+        self._cache[user_id] = result
+        return result
 
     def get_rapport_level(self, user_id: str = "default") -> str:
         """Quick rapport level check: 'new', 'acquaintance', 'familiar', 'close'."""
@@ -224,28 +246,32 @@ class RapportTracker:
         """Get a timeline of how disclosure depth has progressed.
 
         Shows when the user first shared each depth level.
-        Useful for understanding the trust-building trajectory.
+        Early-exits once all 4 depth levels have been found.
         """
         all_memories = self.storage.get_recent_memories(
-            user_id=user_id, limit=1000,
+            user_id=user_id, limit=300,
         )
         all_memories.sort(key=lambda m: m.created_at)
 
+        depth_names = {
+            1: "interests", 2: "personal details",
+            3: "relationships & emotions", 4: "vulnerable disclosures",
+        }
         milestones = []
-        seen_depths = set()
+        seen_depths: set[int] = set()
 
         for mem in all_memories:
             depth = self._compute_memory_depth(mem)
             if depth > 0 and depth not in seen_depths:
                 seen_depths.add(depth)
-                depth_names = {1: "interests", 2: "personal details",
-                               3: "relationships & emotions", 4: "vulnerable disclosures"}
                 milestones.append({
                     "depth": depth,
                     "label": depth_names.get(depth, f"level {depth}"),
                     "first_seen": mem.created_at,
                     "content_hint": (mem.summary or mem.content[:80]),
                 })
+                if len(seen_depths) == 4:
+                    break
 
         return milestones
 

@@ -22,7 +22,6 @@ in the current query.
 from __future__ import annotations
 
 import time
-from typing import Optional
 
 from ..types import (
     EmotionalState, Memory, MemoryType, RetrievalResult,
@@ -31,9 +30,10 @@ from ..protocols import Embedder, StorageBackend
 from ..layers.episodic import EpisodicLayer
 from ..layers.semantic import SemanticLayer
 from ..layers.emotional import EmotionalLayer
+from ..layers.identity import IdentityLayer
 from ..layers.rapport import compute_memory_depth, RAPPORT_DEPTH_LIMITS
+from ..layers.context_namespace import ContextNamespace
 from ..graph.associations import AssociationGraph
-from ..utils.text import extract_keywords
 
 
 class RippleRetriever:
@@ -55,6 +55,8 @@ class RippleRetriever:
         semantic: SemanticLayer,
         emotional: EmotionalLayer,
         graph: AssociationGraph,
+        identity: IdentityLayer | None = None,
+        context_ns: ContextNamespace | None = None,
         # Retrieval parameters
         max_results: int = 10,
         max_ripple_depth: int = 3,
@@ -72,6 +74,8 @@ class RippleRetriever:
         self.semantic = semantic
         self.emotional = emotional
         self.graph = graph
+        self.identity = identity
+        self.context_ns = context_ns
 
         self.max_results = max_results
         self.max_ripple_depth = max_ripple_depth
@@ -170,35 +174,56 @@ class RippleRetriever:
                         ripple_depth=0,
                     )
 
+        # Identity memories: always searched for personality consistency
+        if self.identity and MemoryType.SEMANTIC in memory_types:
+            identity_results = self.identity.search_identity(
+                query, user_id=user_id, limit=10,
+            )
+            for mem, sim in identity_results:
+                if mem.id in candidates:
+                    candidates[mem.id].relevance_score = max(
+                        candidates[mem.id].relevance_score, sim,
+                    )
+                else:
+                    candidates[mem.id] = RetrievalResult(
+                        memory=mem,
+                        relevance_score=sim,
+                        strength_score=mem.current_strength,
+                        ripple_depth=0,
+                    )
+
         if not candidates:
             return []
 
         # Phase 2: Ripple through the association graph
         seed_ids = list(candidates.keys())
-        activations = self.graph.ripple(
+        activations, ripple_depths = self.graph.ripple(
             seed_ids=seed_ids,
             max_depth=self.max_ripple_depth,
             decay_factor=self.ripple_decay,
             max_total=self.candidates_per_layer * 2,
         )
 
-        # Add ripple-discovered memories
+        # Add ripple-discovered memories (batch-fetch new ones)
+        new_ripple_ids = [
+            mid for mid in activations
+            if mid not in candidates
+        ]
+        ripple_batch = self.storage.get_memories_batch(new_ripple_ids)
+
         for mem_id, activation in activations.items():
             if mem_id in candidates:
                 # Boost existing candidates with association support
                 candidates[mem_id].association_score = activation
             else:
-                # New memory discovered via ripple
-                mem = self.storage.get_memory(mem_id)
+                mem = ripple_batch.get(mem_id)
                 if mem and mem.user_id == user_id:
                     candidates[mem_id] = RetrievalResult(
                         memory=mem,
                         relevance_score=0.0,
                         strength_score=mem.current_strength,
                         association_score=activation,
-                        ripple_depth=self._compute_ripple_depth(
-                            mem_id, seed_ids, activations
-                        ),
+                        ripple_depth=ripple_depths.get(mem_id, 0),
                     )
 
         # Phase 3: Emotional scoring
@@ -217,6 +242,24 @@ class RippleRetriever:
                 baseline = result.memory.emotion.intensity() * 0.3
                 result.emotional_score = max(result.emotional_score, baseline)
 
+        # Phase 3b: Normalize relevance across the candidate set.
+        # The absolute magnitude of a seed's relevance score is
+        # embedder-dependent — the builtin spectral-hash embedder produces
+        # cosine scores compressed into a low range (~0.05-0.3) even for
+        # strong semantic matches, while a transformer spreads them 0-1.
+        # Left un-normalized, the fixed w_relevance weight is swamped by
+        # strength/association (which are already 0-1), so ranking collapses
+        # to "by memory strength" instead of "by query relevance". Scaling
+        # relevance by the best seed restores it as the dominant ranking
+        # signal regardless of embedder, with no effect when it is already
+        # well-scaled (the max simply maps to 1.0).
+        max_relevance = max(
+            (r.relevance_score for r in candidates.values()), default=0.0,
+        )
+        if max_relevance > 1e-9:
+            for result in candidates.values():
+                result.relevance_score = result.relevance_score / max_relevance
+
         # Phase 4: Compute final scores and rank
         for result in candidates.values():
             result.compute_final_score(
@@ -228,12 +271,11 @@ class RippleRetriever:
 
         # Phase 4a: Habit-based topic boosts
         # If the user typically discusses certain topics at this time of day,
-        # give matching memories a score bonus. This makes the AI feel like
-        # it "knows your rhythm" — gaming memories surface on weekend evenings,
-        # work memories on weekday mornings, etc.
+        # give matching memories a score bonus. Uses pre-stored tags instead
+        # of re-extracting keywords from content.
         if topic_boosts:
             for result in candidates.values():
-                mem_keywords = set(extract_keywords(result.memory.content, top_k=10))
+                mem_keywords = result.memory.tags
                 best_boost = 0.0
                 for topic, boost in topic_boosts.items():
                     if topic in mem_keywords:
@@ -256,19 +298,38 @@ class RippleRetriever:
                 if compute_memory_depth(r.memory) <= max_depth
             }
 
+        # Phase 4c: Filter superseded beliefs
+        candidates = {
+            mid: r for mid, r in candidates.items()
+            if not r.memory.metadata.get("superseded")
+        }
+
         ranked = sorted(
             candidates.values(),
             key=lambda r: r.final_score,
             reverse=True,
         )
 
+        # Apply context namespace filtering (privacy + namespace separation)
+        if self.context_ns:
+            ranked = self.context_ns.filter_results(ranked)
+
         # Take top results
         top_results = ranked[:max_results]
 
-        # Reinforce retrieved memories (they were accessed!)
+        # Reinforce retrieved memories (they were accessed!).
+        # Skip memories that were already reinforced within the last
+        # 60 seconds to avoid redundant DB writes when recall() and
+        # build_context() fire in the same request cycle.
+        now = time.time()
+        to_update = []
         for result in top_results:
-            result.memory.reinforce()
-            self.storage.update_memory(result.memory)
+            mem = result.memory
+            if now - mem.last_accessed > 60:
+                mem.reinforce()
+                to_update.append(mem)
+        if to_update:
+            self.storage.update_memories_batch(to_update)
 
         # Reinforce the association paths between co-retrieved memories
         if len(top_results) >= 2:
@@ -277,77 +338,48 @@ class RippleRetriever:
 
         return top_results
 
-    def recall_for_context(
+    def format_results_as_context(
         self,
-        query: str,
-        user_id: str = "default",
-        current_emotion: EmotionalState | None = None,
+        results: list[RetrievalResult],
         max_tokens: int = 2000,
     ) -> str:
-        """Retrieve memories formatted as context text for an LLM.
+        """Format retrieval results as context text for an LLM prompt.
 
-        This is the convenience method for injecting memory into a prompt.
-        Returns a formatted string ready to be prepended to the AI's context.
+        Builds incrementally within the token budget — stops adding
+        entries when the budget is exhausted instead of building
+        everything then truncating.
         """
-        results = self.recall(
-            query=query,
-            user_id=user_id,
-            current_emotion=current_emotion,
-            max_results=15,
-        )
-
         if not results:
             return ""
 
+        max_chars = max_tokens * 4
         parts = ["[Relevant memories:]"]
+        total_chars = len(parts[0])
 
-        # Group by type for cleaner presentation
         semantic_results = [r for r in results if r.memory.memory_type == MemoryType.SEMANTIC]
         episodic_results = [r for r in results if r.memory.memory_type == MemoryType.EPISODIC]
         emotional_results = [r for r in results if r.memory.memory_type == MemoryType.EMOTIONAL]
 
-        if semantic_results:
-            parts.append("\n[Known facts:]")
-            for r in semantic_results:
+        for header, group, max_content_len in [
+            ("\n[Known facts:]", semantic_results, 0),
+            ("\n[Past conversations:]", episodic_results, 200),
+            ("\n[Emotional context:]", emotional_results, 100),
+        ]:
+            if not group:
+                continue
+            if total_chars + len(header) + 2 > max_chars:
+                continue
+            parts.append(header)
+            total_chars += len(header) + 1
+            for r in group:
                 content = r.memory.summary or r.memory.content
-                parts.append(f"- {content}")
+                if max_content_len:
+                    content = content[:max_content_len]
+                line = f"- {content}"
+                if total_chars + len(line) + 1 > max_chars:
+                    break
+                parts.append(line)
+                total_chars += len(line) + 1
 
-        if episodic_results:
-            parts.append("\n[Past conversations:]")
-            for r in episodic_results:
-                content = r.memory.summary or r.memory.content[:200]
-                parts.append(f"- {content}")
+        return "\n".join(parts)
 
-        if emotional_results:
-            parts.append("\n[Emotional context:]")
-            for r in emotional_results:
-                parts.append(f"- {r.memory.summary or r.memory.content[:100]}")
-
-        context = "\n".join(parts)
-
-        # Rough token limit (1 token ≈ 4 chars)
-        max_chars = max_tokens * 4
-        if len(context) > max_chars:
-            context = context[:max_chars] + "\n[...truncated]"
-
-        return context
-
-    def _compute_ripple_depth(
-        self,
-        memory_id: str,
-        seed_ids: list[str],
-        activations: dict[str, float],
-    ) -> int:
-        """Estimate how many hops this memory is from the seeds.
-
-        Based on the activation level — lower activation = more hops.
-        """
-        if memory_id in seed_ids:
-            return 0
-        activation = activations.get(memory_id, 0)
-        if activation > 0.5:
-            return 1
-        elif activation > 0.2:
-            return 2
-        else:
-            return 3

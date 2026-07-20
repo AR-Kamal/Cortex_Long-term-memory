@@ -29,6 +29,25 @@ from ..types import Memory, MemoryType
 from ..protocols import Embedder, StorageBackend
 from ..utils.text import extract_keywords
 
+# Invariant: all internal keyword lookups pass memory_type=MemoryType.SEMANTIC
+
+_PARTNER_RELATIONS = frozenset({
+    "wife", "husband", "partner", "girlfriend", "boyfriend",
+    "fiance", "fiancee", "fiancé", "fiancée",
+})
+_FAMILY_RELATIONS = frozenset({
+    "mom", "mother", "dad", "father", "sister", "brother",
+    "son", "daughter", "grandma", "grandmother", "grandpa",
+    "grandfather", "aunt", "uncle", "cousin", "niece", "nephew",
+})
+_PET_RELATIONS = frozenset({
+    "dog", "cat", "pet", "bird", "fish", "hamster", "rabbit",
+})
+_PROFESSIONAL_RELATIONS = frozenset({
+    "boss", "coworker", "colleague", "manager",
+    "teacher", "professor", "mentor",
+})
+
 
 _RELATIONSHIP_TAG = "__relationship__"
 
@@ -75,6 +94,17 @@ _RELATIONSHIP_PATTERNS = [
         r"friend|sister|brother|mom|dad|mother|father|son|daughter|boss|coworker|"
         r"dog|cat|pet)\b", re.I),
      None),  # category derived from match
+    # "[Name], who is/who's my [relation]"
+    (re.compile(
+        r"\b([A-Z][a-z]{2,}),?\s+who(?:'s|\s+is)\s+my\s+(wife|husband|partner|"
+        r"girlfriend|boyfriend|friend|sister|brother|mom|dad|mother|father|"
+        r"son|daughter|boss|coworker|dog|cat|pet)\b", re.I),
+     None),
+    # "a [relation] of mine, [Name]" / "a [relation] of mine named [Name]"
+    (re.compile(
+        r"\ba\s+(friend|colleague|coworker|buddy|pal)\s+of\s+mine"
+        r"(?:,\s*|\s+(?:named|called)\s+)([A-Z][a-z]{2,})", re.I),
+     "friend"),
 ]
 
 
@@ -88,20 +118,32 @@ class RelationshipTracker:
     - facts: List of things known about this person
     """
 
-    def __init__(self, storage: StorageBackend, embedder: Embedder) -> None:
+    def __init__(
+        self,
+        storage: StorageBackend,
+        embedder: Embedder,
+        ner=None,
+    ) -> None:
         self.storage = storage
         self.embedder = embedder
+        self._ner = ner
 
     def extract_and_store(
         self, content: str, user_id: str = "default",
     ) -> list[Memory]:
         """Scan a message for relationship mentions and store them.
 
-        Called automatically during message ingestion.
+        Called automatically during message ingestion. Uses regex
+        patterns as the primary extractor. When NER is available,
+        supplements with spaCy PERSON entities to catch mentions
+        the regexes miss.
+
         Returns list of new/updated relationship memories.
         """
         stored = []
+        stored_names: set[str] = set()
 
+        # Regex-based extraction (always runs)
         for pattern, default_category in _RELATIONSHIP_PATTERNS:
             for match in pattern.finditer(content):
                 groups = match.groups()
@@ -134,6 +176,27 @@ class RelationshipTracker:
                 )
                 if mem:
                     stored.append(mem)
+                    stored_names.add(name.lower())
+
+        # NER-based extraction (supplements regex when available)
+        if self._ner is not None:
+            candidates = self._ner.extract_relationship_candidates(content)
+            for cand in candidates:
+                name = cand["name"]
+                if name.lower() in stored_names or name.lower() in _NON_NAMES:
+                    continue
+                if len(name) < 3:
+                    continue
+                mem = self._store_relationship(
+                    person_name=name,
+                    relationship=cand["relationship"],
+                    category=cand["category"],
+                    context=content,
+                    user_id=user_id,
+                )
+                if mem:
+                    stored.append(mem)
+                    stored_names.add(name.lower())
 
         return stored
 
@@ -147,6 +210,7 @@ class RelationshipTracker:
         results = self.storage.search_by_keywords(
             [_RELATIONSHIP_TAG, person_name.lower()],
             user_id=user_id, limit=10,
+            memory_type=MemoryType.SEMANTIC,
         )
         for mem, _score in results:
             if (mem.metadata.get("relationship_entry")
@@ -167,6 +231,7 @@ class RelationshipTracker:
         """Get all known people for a user."""
         results = self.storage.search_by_keywords(
             [_RELATIONSHIP_TAG], user_id=user_id, limit=200,
+            memory_type=MemoryType.SEMANTIC,
         )
         people = []
         for mem, _score in results:
@@ -220,6 +285,7 @@ class RelationshipTracker:
         results = self.storage.search_by_keywords(
             [_RELATIONSHIP_TAG, person_name.lower()],
             user_id=user_id, limit=10,
+            memory_type=MemoryType.SEMANTIC,
         )
         for mem, _score in results:
             if (mem.metadata.get("relationship_entry")
@@ -228,10 +294,11 @@ class RelationshipTracker:
                 if fact not in facts:
                     facts.append(fact)
                     mem.metadata["person_facts"] = facts
-                    # Update content to include the new fact for search
                     mem.content = self._build_content(mem.metadata)
                     mem.embedding = self.embedder.embed(mem.content)
+                    self.embedder.update_idf(mem.content)
                     self.storage.update_memory(mem)
+                    self._refresh_relationship_keywords(mem)
                 return True
         return False
 
@@ -242,6 +309,7 @@ class RelationshipTracker:
         query_emb = self.embedder.embed(query)
         results = self.storage.search_by_keywords(
             [_RELATIONSHIP_TAG], user_id=user_id, limit=50,
+            memory_type=MemoryType.SEMANTIC,
         )
         scored = []
         for mem, _kw_score in results:
@@ -285,7 +353,9 @@ class RelationshipTracker:
                         mem.metadata["person_facts"] = facts
                         mem.content = self._build_content(mem.metadata)
                         mem.embedding = self.embedder.embed(mem.content)
+                        self.embedder.update_idf(mem.content)
                 self.storage.update_memory(mem)
+                self._refresh_relationship_keywords(mem)
             return None
 
         # New person — create relationship memory
@@ -304,6 +374,8 @@ class RelationshipTracker:
         }
 
         full_content = self._build_content(metadata)
+        embedding = self.embedder.embed(full_content)
+        self.embedder.update_idf(full_content)
         memory = Memory(
             content=full_content,
             summary=content,
@@ -311,7 +383,7 @@ class RelationshipTracker:
             user_id=user_id,
             base_strength=0.8,
             decay_rate=0.005,  # Very slow decay — people are important
-            embedding=self.embedder.embed(full_content),
+            embedding=embedding,
             tags={_RELATIONSHIP_TAG, category, person_name.lower(), relationship},
             metadata=metadata,
         )
@@ -320,6 +392,15 @@ class RelationshipTracker:
         keywords.extend(extract_keywords(full_content, top_k=5))
         self.storage.store_memory(memory, keywords=keywords)
         return memory
+
+    def _refresh_relationship_keywords(self, mem: Memory) -> None:
+        """Refresh keywords while preserving relationship-specific tags."""
+        name = mem.metadata.get("person_name", "")
+        rel = mem.metadata.get("relationship", "")
+        cat = mem.metadata.get("rel_category", "")
+        keywords = [_RELATIONSHIP_TAG, name.lower(), rel.lower(), cat]
+        keywords.extend(extract_keywords(mem.content, top_k=10))
+        self.storage.refresh_memory_keywords(mem.id, keywords)
 
     def _build_content(self, metadata: dict) -> str:
         """Build searchable content string from relationship metadata."""
@@ -332,29 +413,32 @@ class RelationshipTracker:
         return "\n".join(parts)
 
     def _extract_fact_from_context(self, context: str, person_name: str) -> str:
-        """Try to extract a specific fact about a person from context."""
-        # Simple heuristic: take the sentence containing the name
+        """Try to extract a specific fact about a person from context.
+
+        Skips bot commands and very short fragments.
+        """
         sentences = re.split(r'[.!?]+', context)
         for sentence in sentences:
-            if person_name.lower() in sentence.lower() and len(sentence.strip()) > 20:
-                return sentence.strip()
+            stripped = sentence.strip()
+            if len(stripped) <= 20:
+                continue
+            if person_name.lower() not in stripped.lower():
+                continue
+            if stripped.startswith(("!", "/", "\\")) or stripped.lower().startswith(("hey ", "ok ")):
+                continue
+            return stripped
         return ""
 
     @staticmethod
     def _categorize_relation(relation: str) -> str:
         """Categorize a relationship type."""
         relation = relation.lower()
-        family = {"mom", "mother", "dad", "father", "sister", "brother",
-                  "son", "daughter", "grandma", "grandmother", "grandpa",
-                  "grandfather", "aunt", "uncle", "cousin", "niece", "nephew",
-                  "wife", "husband"}
-        pets = {"dog", "cat", "pet", "bird", "fish", "hamster", "rabbit"}
-        professional = {"boss", "coworker", "colleague", "manager",
-                       "teacher", "professor", "mentor"}
-        if relation in family:
+        if relation in _PARTNER_RELATIONS:
+            return "partner"
+        if relation in _FAMILY_RELATIONS:
             return "family"
-        if relation in pets:
+        if relation in _PET_RELATIONS:
             return "pet"
-        if relation in professional:
+        if relation in _PROFESSIONAL_RELATIONS:
             return "professional"
         return "friend"

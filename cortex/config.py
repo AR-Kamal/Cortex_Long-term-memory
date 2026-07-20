@@ -24,12 +24,54 @@ class StorageConfig:
 
 @dataclass
 class EmbeddingConfig:
-    """Controls the built-in embedding system."""
+    """Controls the embedding system.
+
+    Set embedder_type to "transformer" to use sentence-transformers
+    instead of the default spectral hash projection. Requires:
+        pip install sentence-transformers
+    """
+    embedder_type: str = "builtin"   # "builtin" (zero-dep) or "transformer"
+    # Built-in embedder settings
     dimensions: int = 256            # Vector dimensions (higher = more precise, slower)
     ngram_range: tuple[int, int] = (2, 4)  # Character n-gram range
     use_word_bigrams: bool = True
     hash_seed: int = 42             # Deterministic random projection
     num_hash_features: int = 8192   # Sparse vector size before projection
+    # Transformer embedder settings (only used when embedder_type="transformer")
+    transformer_model: str = "all-MiniLM-L6-v2"
+    transformer_device: str = "cpu"  # "cpu", "cuda", or "mps"
+    # Migration: auto re-embed all memories when embedder type/dimensions change
+    auto_migrate: bool = False
+
+
+@dataclass
+class NERConfig:
+    """Named Entity Recognition settings (optional spaCy integration).
+
+    When enabled, spaCy NER supplements the regex-based extraction in
+    the relationship tracker and consolidator. Requires:
+        pip install spacy
+        python -m spacy download en_core_web_sm
+    """
+    enabled: bool = False
+    spacy_model: str = "en_core_web_sm"
+
+
+@dataclass
+class EmotionConfig:
+    """Automatic emotion detection from message text.
+
+    When auto_detect is True, store_message() auto-detects emotional
+    state from text when the caller doesn't provide one explicitly.
+
+    detector_type:
+        "builtin" — keyword-based, zero dependencies, fast (~0.1ms)
+        "transformer" — HuggingFace pipeline, requires: pip install transformers torch
+    """
+    auto_detect: bool = False
+    detector_type: str = "builtin"  # "builtin" or "transformer"
+    transformer_model: str = "j-hartmann/emotion-english-distilroberta-base"
+    transformer_device: str = "cpu"
 
 
 @dataclass
@@ -66,6 +108,8 @@ class ConsolidationConfig:
     similarity_threshold: float = 0.6       # How similar episodes must be to cluster
     max_cluster_size: int = 20
     auto_consolidate: bool = True
+    use_llm: bool = False
+    llm_max_cluster_tokens: int = 2000
 
 
 @dataclass
@@ -125,6 +169,8 @@ class CortexConfig:
     """Master configuration for the entire Cortex memory system."""
     storage: StorageConfig = field(default_factory=StorageConfig)
     embedding: EmbeddingConfig = field(default_factory=EmbeddingConfig)
+    ner: NERConfig = field(default_factory=NERConfig)
+    emotion: EmotionConfig = field(default_factory=EmotionConfig)
     decay: DecayConfig = field(default_factory=DecayConfig)
     retrieval: RetrievalConfig = field(default_factory=RetrievalConfig)
     consolidation: ConsolidationConfig = field(default_factory=ConsolidationConfig)

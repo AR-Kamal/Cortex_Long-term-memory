@@ -11,11 +11,13 @@ all the specialized brain regions.
 
 from __future__ import annotations
 
+import logging
+import re
 import time
 import uuid
+from collections import deque
 from functools import cached_property
-from pathlib import Path
-from typing import Optional
+from typing import Any
 
 from .config import CortexConfig
 from .types import (
@@ -46,7 +48,6 @@ from .sub_apis import (
     ForgettingAPI, ProactiveAPI, RapportAPI, ContextAPI,
 )
 from .utils.timing import timer, PerformanceTracker
-from .utils.text import extract_keywords
 
 
 class CortexEngine:
@@ -68,12 +69,23 @@ class CortexEngine:
         *,
         storage: StorageBackend | None = None,
         embedder: Embedder | None = None,
+        ner=None,
+        emotion_detector=None,
+        llm=None,
     ) -> None:
         self.config = config or CortexConfig()
         self._perf = PerformanceTracker()
+        self._injected_ner = ner
+        self._emotion_detector = emotion_detector or self._create_emotion_detector(self.config)
+        self._llm = llm
 
         # Initialize storage — use injected backend or create default SQLite
         if storage is not None:
+            if not isinstance(storage, StorageBackend):
+                raise TypeError(
+                    f"storage must implement the StorageBackend protocol, "
+                    f"got {type(storage).__name__}"
+                )
             self._storage = storage
         else:
             db_path = self.config.resolve_db_path()
@@ -83,23 +95,23 @@ class CortexEngine:
                 max_cache_embeddings=self.config.storage.max_cache_embeddings,
             )
 
-        # Initialize embedding — use injected embedder or create default
+        # Initialize embedding — use injected embedder or create from config
         if embedder is not None:
+            if not isinstance(embedder, Embedder):
+                raise TypeError(
+                    f"embedder must implement the Embedder protocol, "
+                    f"got {type(embedder).__name__}"
+                )
             self._embedder = embedder
         else:
-            self._embedder = BuiltinEmbedder(
-                dimensions=self.config.embedding.dimensions,
-                num_hash_features=self.config.embedding.num_hash_features,
-                ngram_range=self.config.embedding.ngram_range,
-                use_bigrams=self.config.embedding.use_word_bigrams,
-                seed=self.config.embedding.hash_seed,
-            )
+            self._embedder = self._create_embedder(self.config)
 
         # Restore IDF state from previous runs (prevents embedding drift)
         idf_state = self._storage.load_embedder_state()
         if idf_state:
             self._embedder.set_idf_state(idf_state)
 
+        self._check_embedder_migration()
         self._init_layers()
 
     def _init_layers(self) -> None:
@@ -111,16 +123,23 @@ class CortexEngine:
         """
         config = self.config
 
+        # NER (optional — None when spaCy isn't installed or disabled)
+        self._ner = getattr(self, "_injected_ner", None) or self._create_ner(config)
+
         # Memory layers
         self._sensory = SensoryBuffer(
             max_size=config.sensory.max_buffer_size,
             summary_threshold=config.sensory.summary_threshold,
+            default_decay_rate=config.decay.default_decay_rate,
+            reinforcement_bonus=config.decay.reinforcement_bonus,
         )
         self._episodic = EpisodicLayer(self._storage, self._embedder)
         self._semantic = SemanticLayer(self._storage, self._embedder)
         self._emotional = EmotionalLayer(self._storage)
         self._identity = IdentityLayer(self._storage, self._embedder)
-        self._relationships = RelationshipTracker(self._storage, self._embedder)
+        self._relationships = RelationshipTracker(
+            self._storage, self._embedder, ner=self._ner,
+        )
         self._proactive = ProactiveMemory(
             self._storage, self._embedder,
             relationship_tracker=self._relationships,
@@ -131,6 +150,12 @@ class CortexEngine:
         self._context_ns = ContextNamespace()
         self._rapport = RapportTracker(self._storage)
         self._calendar = CalendarAwareness(self._storage, self._embedder)
+        self._people_cache: list[dict] | None = None
+        self._people_patterns: list[tuple[re.Pattern, dict]] = []
+        self._recent_memories_ring: deque[Memory] = deque(maxlen=30)
+        self._recent_ring_max = 30
+        self._idf_save_counter = 0
+        self._idf_save_interval = 20
 
         # Association graph
         self._graph = AssociationGraph(
@@ -141,6 +166,9 @@ class CortexEngine:
         )
 
         # Consolidation (with feedback loop to identity/relationships)
+        llm = getattr(self, "_llm", None)
+        if llm is not None and not config.consolidation.use_llm:
+            llm = None
         self._consolidator = MemoryConsolidator(
             storage=self._storage,
             embedder=self._embedder,
@@ -150,6 +178,10 @@ class CortexEngine:
             max_cluster_size=config.consolidation.max_cluster_size,
             relationship_tracker=self._relationships,
             identity_layer=self._identity,
+            min_prune_strength=config.decay.minimum_strength,
+            ner=self._ner,
+            llm=llm,
+            llm_max_cluster_chars=config.consolidation.llm_max_cluster_tokens * 4,
         )
 
         # Retrieval
@@ -160,6 +192,8 @@ class CortexEngine:
             semantic=self._semantic,
             emotional=self._emotional,
             graph=self._graph,
+            identity=self._identity,
+            context_ns=self._context_ns,
             max_results=config.retrieval.max_results,
             max_ripple_depth=config.retrieval.max_ripple_depth,
             ripple_decay=config.retrieval.ripple_decay_factor,
@@ -219,6 +253,9 @@ class CortexEngine:
         config: CortexConfig,
         storage: StorageBackend,
         embedder: Embedder | None = None,
+        ner=None,
+        emotion_detector=None,
+        llm=None,
     ) -> CortexEngine:
         """Create an engine using a pre-existing storage backend.
 
@@ -228,23 +265,31 @@ class CortexEngine:
         engine = object.__new__(cls)
         engine.config = config
         engine._perf = PerformanceTracker()
+        engine._injected_ner = ner
+        engine._emotion_detector = emotion_detector or cls._create_emotion_detector(config)
+        engine._llm = llm
+
+        if not isinstance(storage, StorageBackend):
+            raise TypeError(
+                f"storage must implement the StorageBackend protocol, "
+                f"got {type(storage).__name__}"
+            )
         engine._storage = storage
 
-        # Initialize embedding — use injected embedder or create default
         if embedder is not None:
+            if not isinstance(embedder, Embedder):
+                raise TypeError(
+                    f"embedder must implement the Embedder protocol, "
+                    f"got {type(embedder).__name__}"
+                )
             engine._embedder = embedder
         else:
-            engine._embedder = BuiltinEmbedder(
-                dimensions=config.embedding.dimensions,
-                num_hash_features=config.embedding.num_hash_features,
-                ngram_range=config.embedding.ngram_range,
-                use_bigrams=config.embedding.use_word_bigrams,
-                seed=config.embedding.hash_seed,
-            )
+            engine._embedder = cls._create_embedder(config)
         idf_state = storage.load_embedder_state()
         if idf_state:
             engine._embedder.set_idf_state(idf_state)
 
+        engine._check_embedder_migration()
         engine._init_layers()
         return engine
 
@@ -258,14 +303,30 @@ class CortexEngine:
         sid = session_id or uuid.uuid4().hex[:12]
         self._current_session = sid
         self._sensory.start_session(sid)
+        self._rapport.invalidate_cache(self.config.user_id)
+        self._people_cache = None
+        # Seed the recent-memories ring from DB once per session
+        self._recent_memories_ring = deque(
+            self._storage.get_recent_memories(
+                user_id=self.config.user_id, limit=self._recent_ring_max,
+            ),
+            maxlen=self._recent_ring_max,
+        )
         return sid
 
     def end_session(self) -> list[Memory]:
         """End the current session and flush the sensory buffer to long-term memory."""
-        # Capture buffered turns before flushing (for emotional marker creation)
-        buffered_turns = list(self._sensory._buffer)
+        if not self._current_session:
+            return []
+
+        buffered_turns = self._sensory.get_buffered_turns()
 
         memories = self._sensory.flush_all()
+
+        # Batch-embed all memories up front (5-10x faster with transformers)
+        if memories:
+            self._episodic.pre_embed_batch(memories)
+
         stored = []
         for mem in memories:
             mem.user_id = self.config.user_id
@@ -275,8 +336,12 @@ class CortexEngine:
             stored.append(mem)
 
         # Create emotional markers for emotionally significant turns
-        # that weren't captured during real-time processing
+        # that weren't already captured during real-time processing.
+        # Skip turns that were immediately encoded — store_message()
+        # already created their emotional markers.
         for turn in buffered_turns:
+            if turn.metadata.get("immediate_encode"):
+                continue
             if turn.emotion.intensity() > 0.3:
                 self._emotional.store_emotional_marker(
                     content=turn.content,
@@ -285,12 +350,16 @@ class CortexEngine:
                     session_id=turn.session_id,
                 )
 
-        # Record mood snapshot for cross-session trend tracking
-        if buffered_turns:
+        # Record mood snapshot for cross-session trend tracking.
+        # Use full emotional arc and session contents (which include
+        # flushed turns), so long sessions don't lose early data.
+        emotional_arc = self._sensory.get_emotional_arc()
+        session_turns_content = self._sensory.get_session_contents()
+        if emotional_arc or session_turns_content:
             self._mood_tracker.record_session_mood(
                 session_id=self._current_session,
-                turns_content=[t.content for t in buffered_turns],
-                emotions=[t.emotion for t in buffered_turns],
+                turns_content=session_turns_content,
+                emotions=emotional_arc or [t.emotion for t in buffered_turns],
                 user_id=self.config.user_id,
             )
 
@@ -301,6 +370,11 @@ class CortexEngine:
             ):
                 self._consolidator.consolidate(user_id=self.config.user_id)
 
+        # Persist IDF state so embedding quality survives crashes
+        self._storage.save_embedder_state(self._embedder.get_idf_state())
+
+        self._rapport.invalidate_cache(self.config.user_id)
+        self._people_cache = None
         self._current_session = ""
         return stored
 
@@ -332,6 +406,9 @@ class CortexEngine:
             self.start_session()
 
         with timer("store_message") as t:
+            if emotion is None and self._emotion_detector is not None:
+                emotion = self._emotion_detector.detect(content)
+
             turn = ConversationTurn(
                 role=role,
                 content=content,
@@ -340,17 +417,22 @@ class CortexEngine:
                 metadata=metadata or {},
             )
 
-            # Auto-extract relationships and dates from user messages
-            if role == "user":
+            # Add to sensory buffer — it decides if this needs immediate encoding.
+            # The noise filter runs inside add_turn and sets metadata.
+            immediate_memory = self._sensory.add_turn(turn)
+
+            # Auto-extract relationships and dates from user messages,
+            # but skip noise ("lol", "hi") — add_turn marks noise via
+            # metadata before returning None.
+            is_noise = turn.metadata.get("importance_signals") == ["noise"]
+            if role == "user" and not is_noise:
                 self._relationships.extract_and_store(
                     content, user_id=self.config.user_id,
                 )
+                self._people_cache = None
                 self._calendar.extract_and_store_dates(
                     content, user_id=self.config.user_id,
                 )
-
-            # Add to sensory buffer — it decides if this needs immediate encoding
-            immediate_memory = self._sensory.add_turn(turn)
 
             if immediate_memory:
                 immediate_memory.user_id = self.config.user_id
@@ -369,6 +451,13 @@ class CortexEngine:
                     )
 
         self._perf.record("store_message", t["elapsed_ms"])
+
+        # Periodic IDF save to reduce data loss on crash
+        self._idf_save_counter += 1
+        if self._idf_save_counter >= self._idf_save_interval:
+            self._storage.save_embedder_state(self._embedder.get_idf_state())
+            self._idf_save_counter = 0
+
         return immediate_memory
 
     def store_fact(
@@ -455,14 +544,17 @@ class CortexEngine:
         """Recall memories formatted as context text for an LLM prompt.
 
         Convenience method that returns a formatted string ready to be
-        injected into a conversation prompt.
+        injected into a conversation prompt. Uses the engine's recall()
+        so rapport-gated filtering and habit-based topic boosts apply.
         """
         with timer("recall_context", warn_ms=2000) as t:
-            context = self._retriever.recall_for_context(
+            results = self.recall(
                 query=query,
-                user_id=self.config.user_id,
                 current_emotion=current_emotion,
-                max_tokens=max_tokens,
+                max_results=15,
+            )
+            context = self._retriever.format_results_as_context(
+                results, max_tokens=max_tokens,
             )
 
         self._perf.record("recall_context", t["elapsed_ms"])
@@ -622,11 +714,16 @@ class CortexEngine:
 
         "Welcome back! How did that job interview go?"
         Finds the most interesting unresolved topics from past sessions.
+        Mood-aware: suppresses negative/sensitive topics during declining mood.
         """
+        trend = self._mood_tracker.get_mood_trend(
+            user_id=self.config.user_id, days=14,
+        )
         return self._proactive.suggest_for_returning_user(
             user_id=self.config.user_id,
             limit=limit,
             min_absence_hours=min_absence_hours,
+            mood_trend=trend.get("trend"),
         )
 
     # ========== Selective Forgetting ==========
@@ -793,6 +890,29 @@ class CortexEngine:
 
     # ========== Calendar Awareness ==========
 
+    def store_event(
+        self,
+        title: str,
+        month: int,
+        day: int,
+        recurring: bool = True,
+        event_type: str = "custom",
+    ) -> Memory | None:
+        """Programmatically store a calendar event.
+
+        Args:
+            title: Event description (e.g. "Emma's birthday")
+            month: Month number (1-12)
+            day: Day of month (1-31)
+            recurring: Whether this repeats yearly
+            event_type: Event category (e.g. "birthday", "custom")
+        """
+        return self._calendar.store_event(
+            title=title, month=month, day=day,
+            user_id=self.config.user_id,
+            recurring=recurring, event_type=event_type,
+        )
+
     def get_upcoming_events(self, within_days: int = 7) -> list[dict]:
         """Check for upcoming birthdays, events, and anniversaries.
 
@@ -843,6 +963,18 @@ class CortexEngine:
         with timer("build_context", warn_ms=3000) as t:
             sections: list[tuple[str, str, int]] = []  # (label, content, priority)
 
+            # Pre-fetch shared data to avoid redundant DB queries.
+            # recall() internally fetches rapport_level and topic_boosts,
+            # and suggest_memories() fetches mood_trend — cache them here.
+            rapport = self._rapport.assess_rapport(user_id=self.config.user_id)
+            rapport_level = rapport.get("level", "new")
+            mood_trend = self._mood_tracker.get_mood_trend(
+                user_id=self.config.user_id, days=14,
+            )
+            topic_boosts = self._habits.get_current_topic_boosts(
+                user_id=self.config.user_id,
+            )
+
             # 1. AI Identity (highest priority — always include)
             identity = self.get_identity_context()
             if identity:
@@ -862,9 +994,15 @@ class CortexEngine:
                         90,
                     ))
 
-            # 3. Relevant recalled memories
-            results = self.recall(
-                query=query, current_emotion=current_emotion, max_results=10,
+            # 3. Relevant recalled memories (use retriever directly
+            #    with pre-fetched rapport/boosts to avoid re-fetching)
+            results = self._retriever.recall(
+                query=query,
+                user_id=self.config.user_id,
+                current_emotion=current_emotion,
+                max_results=10,
+                rapport_level=rapport_level,
+                topic_boosts=topic_boosts,
             )
             if results:
                 mem_lines = []
@@ -882,36 +1020,45 @@ class CortexEngine:
             if people_context:
                 sections.append(("People mentioned", people_context, 75))
 
-            # 5. Emotional context
-            if current_emotion and current_emotion.intensity() > 0.2:
-                mood_comparison = self.compare_mood_to_baseline(current_emotion)
-                if mood_comparison.get("differs"):
-                    sections.append((
-                        "Emotional context",
-                        mood_comparison.get("detail", ""),
-                        70,
-                    ))
+            # 5. Emotional context — derive from pre-fetched mood_trend
+            if (current_emotion and current_emotion.intensity() > 0.2
+                    and "avg_valence" in mood_trend):
+                v_diff = current_emotion.valence - mood_trend["avg_valence"]
+                a_diff = current_emotion.arousal - mood_trend.get("avg_arousal", 0.0)
+                magnitude = (v_diff ** 2 + a_diff ** 2) ** 0.5
+                if magnitude > 0.25:
+                    if abs(v_diff) > abs(a_diff):
+                        detail = ("Current mood is notably more positive than usual"
+                                  if v_diff > 0 else "Current mood is more negative than usual")
+                    else:
+                        detail = ("Current energy level is higher than usual"
+                                  if a_diff > 0 else "Current energy level is lower than usual")
+                    sections.append(("Emotional context", detail, 70))
 
-            # 6. Mood trend (if notable)
-            trend = self.get_mood_trend(days=14)
-            if trend.get("trend") in ("improving", "declining", "volatile"):
+            # 6. Mood trend (if notable) — reuse pre-fetched trend
+            if mood_trend.get("trend") in ("improving", "declining", "volatile"):
                 sections.append((
                     "Recent mood trend",
-                    trend.get("detail", ""),
+                    mood_trend.get("detail", ""),
                     60,
                 ))
 
-            # 7. Rapport guidance (helps AI calibrate tone)
-            rapport = self._rapport.assess_rapport(user_id=self.config.user_id)
-            if rapport.get("level") != "new":
+            # 7. Rapport guidance — reuse pre-fetched rapport
+            if rapport_level != "new":
                 sections.append((
                     "Relationship level",
                     f"{rapport.get('detail', '')}. {rapport.get('guidance', '')}",
                     55,
                 ))
 
-            # 8. Upcoming events and anniversaries
-            upcoming = self.get_upcoming_events(within_days=3)
+            # 8. Upcoming events and anniversaries (single calendar fetch)
+            cal_mems = self._calendar._fetch_calendar_memories(
+                user_id=self.config.user_id,
+            )
+            upcoming = self._calendar.get_upcoming_events(
+                user_id=self.config.user_id, within_days=3,
+                _prefetched=cal_mems,
+            )
             anniversary = self._calendar.check_first_anniversary(
                 user_id=self.config.user_id,
             )
@@ -928,7 +1075,7 @@ class CortexEngine:
                         f"In {event['days_until']} days: {event['description']}"
                     )
             today_activities = self._calendar.is_recurring_day(
-                user_id=self.config.user_id,
+                user_id=self.config.user_id, _prefetched=cal_mems,
             )
             for act in today_activities:
                 event_lines.append(f"Today's recurring: {act}")
@@ -939,12 +1086,14 @@ class CortexEngine:
                     65,
                 ))
 
-            # 9. Proactive suggestions (lowest priority but high value)
+            # 9. Proactive suggestions — pass pre-fetched mood_trend
             if include_proactive:
-                suggestions = self.suggest_memories(
+                suggestions = self._proactive.suggest(
                     current_content=query,
-                    current_emotion=current_emotion,
+                    user_id=self.config.user_id,
                     limit=2,
+                    current_emotion=current_emotion,
+                    mood_trend=mood_trend.get("trend"),
                 )
                 if suggestions:
                     sug_lines = [
@@ -967,11 +1116,11 @@ class CortexEngine:
             for label, content, _priority in sections:
                 section_text = f"\n[{label}:]\n{content}"
                 if total_chars + len(section_text) > max_chars:
-                    # Try truncating this section to fit remaining space
                     remaining = max_chars - total_chars - len(f"\n[{label}:]\n")
                     if remaining > 50:
                         parts.append(f"\n[{label}:]\n{content[:remaining]}...")
-                    break
+                        total_chars = max_chars
+                    continue
                 parts.append(section_text)
                 total_chars += len(section_text)
 
@@ -981,16 +1130,37 @@ class CortexEngine:
         return context
 
     def _extract_people_context(self, text: str) -> str:
-        """Check if any known people are mentioned in text and return their info."""
-        all_people = self.get_all_people()
-        if not all_people:
+        """Check if any known people are mentioned in text and return their info.
+
+        Uses a cached name set and pre-compiled regex patterns to avoid
+        repeated compilation. Cache is populated on first call per session
+        and cleared on session boundaries.
+
+        When NER is available, also checks for PERSON entities that match
+        known people — catches references the regex might miss (e.g.
+        full names, nicknames the model recognises).
+        """
+        if self._people_cache is None:
+            self._people_cache = self.get_all_people()
+            self._people_patterns: list[tuple[re.Pattern, dict]] = []
+            for person in self._people_cache:
+                name = person.get("name", "")
+                if name:
+                    pat = re.compile(r'\b' + re.escape(name.lower()) + r'\b')
+                    self._people_patterns.append((pat, person))
+
+        if not self._people_patterns:
             return ""
 
-        mentioned = []
+        mentioned_names: set[str] = set()
+        mentioned: list[str] = []
         text_lower = text.lower()
-        for person in all_people:
-            name = person.get("name", "")
-            if name and name.lower() in text_lower:
+
+        # Regex-based matching (always runs)
+        for pat, person in self._people_patterns:
+            if pat.search(text_lower):
+                name = person.get("name", "")
+                mentioned_names.add(name.lower())
                 rel = person.get("relationship", "")
                 facts = person.get("facts", [])
                 info = f"- {name} (user's {rel})"
@@ -998,7 +1168,42 @@ class CortexEngine:
                     info += f": {facts[0][:80]}"
                 mentioned.append(info)
 
+        # NER-based matching (supplements regex when available)
+        if self._ner is not None:
+            ner_people = self._ner.extract_people(text)
+            for ner_name in ner_people:
+                if ner_name.lower() in mentioned_names:
+                    continue
+                for person in self._people_cache:
+                    known_name = person.get("name", "")
+                    if known_name and known_name.lower() in ner_name.lower():
+                        mentioned_names.add(known_name.lower())
+                        rel = person.get("relationship", "")
+                        facts = person.get("facts", [])
+                        info = f"- {known_name} (user's {rel})"
+                        if facts:
+                            info += f": {facts[0][:80]}"
+                        mentioned.append(info)
+                        break
+
         return "\n".join(mentioned)
+
+    # ========== Tag Search ==========
+
+    def search_by_tags(
+        self, tags: list[str], limit: int = 50,
+    ) -> list[Memory]:
+        """Search memories that contain all specified tags."""
+        try:
+            return self._storage.search_by_tags(
+                tags, user_id=self.config.user_id, limit=limit,
+            )
+        except AttributeError:
+            all_mems = self._storage.get_recent_memories(
+                user_id=self.config.user_id, limit=limit * 5,
+            )
+            tag_set = set(tags)
+            return [m for m in all_mems if tag_set <= m.tags][:limit]
 
     # ========== Maintenance ==========
 
@@ -1034,21 +1239,24 @@ class CortexEngine:
         self._perf.record("consolidate", t["elapsed_ms"])
         return stats
 
-    def get_stats(self) -> dict[str, any]:
+    def get_stats(self) -> dict[str, Any]:
         """Get memory system statistics."""
         counts = self._storage.count_memories(user_id=self.config.user_id)
         return {
             "memory_counts": counts,
             "total_memories": sum(counts.values()),
             "current_session": self._current_session,
-            "sensory_buffer_size": len(self._sensory._buffer),
+            "sensory_buffer_size": self._sensory.buffer_size,
             "performance": {
                 op: self._perf.stats(op)
-                for op in ["store_message", "recall", "recall_context", "consolidate"]
+                for op in [
+                    "store_message", "store_fact", "recall",
+                    "recall_context", "build_context", "consolidate",
+                ]
             },
         }
 
-    def get_growth_stats(self) -> dict[str, any]:
+    def get_growth_stats(self) -> dict[str, Any]:
         """Get detailed growth statistics for capacity monitoring.
 
         Returns active/archived counts, association count, keyword index
@@ -1057,6 +1265,46 @@ class CortexEngine:
         """
         return self._storage.get_growth_stats(user_id=self.config.user_id)
 
+    def export_user_data(self) -> dict[str, Any]:
+        """Export all data for the current user (GDPR data portability).
+
+        Returns a dict with memories categorized by type, associations,
+        identity traits, relationships, and profile data.
+        """
+        user_id = self.config.user_id
+
+        regular_memories = []
+        mood_snapshots = []
+        calendar_events = []
+
+        for mem_type in MemoryType:
+            mems = self._storage.get_memories_by_type(
+                mem_type, user_id=user_id, limit=100_000, include_archived=True,
+            )
+            for mem in mems:
+                d = mem.to_dict()
+                d.pop("embedding", None)
+                if "__mood_snapshot__" in mem.tags:
+                    mood_snapshots.append(d)
+                elif "__calendar_event__" in mem.tags:
+                    calendar_events.append(d)
+                else:
+                    regular_memories.append(d)
+
+        all_assocs = self._storage.get_all_associations_for_user(user_id)
+
+        return {
+            "user_id": user_id,
+            "exported_at": time.time(),
+            "memories": regular_memories,
+            "mood_history": mood_snapshots,
+            "calendar_events": calendar_events,
+            "associations": [a.to_dict() for a in all_assocs],
+            "identity_traits": self.get_all_identity_traits(),
+            "relationships": self.get_all_people(),
+            "profile": self.get_user_profile(),
+        }
+
     def re_embed_all(self) -> dict[str, int]:
         """Re-embed all memories using the current embedder.
 
@@ -1064,31 +1312,61 @@ class CortexEngine:
         become searchable with the new embedding space. Without this,
         old embeddings are incompatible and vector search returns garbage.
 
-        Returns stats: {total, re_embedded, skipped, errors}.
+        Returns stats: {total, re_embedded, skipped, errors, error_details}.
         """
-        stats = {"total": 0, "re_embedded": 0, "skipped": 0, "errors": 0}
+        logger = logging.getLogger(__name__)
+
+        stats: dict[str, Any] = {
+            "total": 0, "re_embedded": 0, "skipped": 0,
+            "errors": 0, "error_details": [],
+        }
+
+        batch_size = 100
+        has_batch_embed = hasattr(self._embedder, "embed_batch")
 
         for mem_type in MemoryType:
             memories = self._storage.get_memories_by_type(
                 mem_type, user_id=self.config.user_id,
                 limit=100_000, include_archived=True,
             )
+            pending: list[Memory] = []
+            pending_texts: list[str] = []
             for mem in memories:
                 stats["total"] += 1
                 text = mem.content
                 if not text or not text.strip():
                     stats["skipped"] += 1
                     continue
-                try:
-                    mem.embedding = self._embedder.embed(text)
-                    self._embedder.update_idf(text)
-                    self._storage.update_memory(mem)
-                    stats["re_embedded"] += 1
-                except Exception:
-                    stats["errors"] += 1
+                pending.append(mem)
+                pending_texts.append(text)
 
-        # Persist new IDF state
+                if len(pending) >= batch_size:
+                    self._re_embed_batch(
+                        pending, pending_texts, has_batch_embed,
+                        stats, logger,
+                    )
+                    pending.clear()
+                    pending_texts.clear()
+
+            if pending:
+                self._re_embed_batch(
+                    pending, pending_texts, has_batch_embed,
+                    stats, logger,
+                )
+
+        # Every embedding vector just changed — the IVF index's centroids and
+        # cell assignments are now stale and would probe the wrong cells.
+        # Invalidate so the next vector search rebuilds from the new vectors.
+        if hasattr(self._storage, "invalidate_vector_index"):
+            self._storage.invalidate_vector_index()
+
         self._storage.save_embedder_state(self._embedder.get_idf_state())
+        if hasattr(self._storage, "save_component_state"):
+            self._storage.save_component_state(
+                self._EMBEDDER_META_KEY,
+                {"type": self._infer_embedder_type(),
+                 "dimensions": self._embedder.dimensions},
+            )
         return stats
 
     def performance_report(self) -> str:
@@ -1097,24 +1375,201 @@ class CortexEngine:
 
     def close(self) -> None:
         """Close the engine and release resources."""
-        if self._current_session:
-            self.end_session()
-        # Persist IDF state so embeddings stay consistent across restarts
-        self._storage.save_embedder_state(self._embedder.get_idf_state())
-        self._storage.close()
+        try:
+            if self._current_session:
+                self.end_session()
+            self._storage.save_embedder_state(self._embedder.get_idf_state())
+        finally:
+            self._storage.close()
 
     # ========== Internal ==========
 
-    def _auto_associate(self, memory: Memory) -> None:
-        """Automatically create associations for a new memory."""
-        recent = self._storage.get_recent_memories(
-            user_id=self.config.user_id, limit=30
+    _EMBEDDER_META_KEY = "embedder_meta"
+
+    def _check_embedder_migration(self) -> None:
+        """Detect embedder type/dimension changes and handle migration.
+
+        Stores {"type": ..., "dimensions": ...} via save_component_state
+        on first run. On subsequent runs, compares stored metadata with
+        the current embedder. If they differ and the DB has memories:
+
+        - auto_migrate=False (default): logs a warning with instructions.
+        - auto_migrate=True: runs re_embed_all() automatically.
+
+        Safe to call before _init_layers() — only touches _storage and
+        _embedder, which are already initialized.
+        """
+        logger = logging.getLogger(__name__)
+
+        current_type = self._infer_embedder_type()
+        current_dims = self._embedder.dimensions
+        current_meta = {"type": current_type, "dimensions": current_dims}
+
+        if not hasattr(self._storage, "load_component_state"):
+            return
+
+        stored = self._storage.load_component_state(self._EMBEDDER_META_KEY)
+
+        if stored is None:
+            # First run (or pre-migration DB). Stamp current metadata.
+            if hasattr(self._storage, "save_component_state"):
+                self._storage.save_component_state(
+                    self._EMBEDDER_META_KEY, current_meta,
+                )
+            return
+
+        stored_type = stored.get("type", "unknown")
+        stored_dims = stored.get("dimensions", 0)
+
+        if stored_type == current_type and stored_dims == current_dims:
+            return
+
+        # Mismatch detected. Check if DB actually has memories to migrate.
+        mem_count = 0
+        if hasattr(self._storage, "count_total"):
+            mem_count = self._storage.count_total(
+                user_id=self.config.user_id, include_archived=True,
+            )
+
+        if mem_count == 0:
+            # Empty DB — just update metadata, no migration needed.
+            self._storage.save_component_state(
+                self._EMBEDDER_META_KEY, current_meta,
+            )
+            return
+
+        if self.config.embedding.auto_migrate:
+            logger.info(
+                "Embedder changed (%s/%dd -> %s/%dd) with %d memories. "
+                "auto_migrate=True: running re_embed_all()...",
+                stored_type, stored_dims, current_type, current_dims,
+                mem_count,
+            )
+            stats = self.re_embed_all()
+            self._storage.save_component_state(
+                self._EMBEDDER_META_KEY, current_meta,
+            )
+            logger.info(
+                "Migration complete: %d re-embedded, %d skipped, %d errors.",
+                stats["re_embedded"], stats["skipped"], stats["errors"],
+            )
+        else:
+            logger.warning(
+                "Embedder mismatch: DB has %d memories embedded with "
+                "%s (%dd) but current embedder is %s (%dd). "
+                "Similarity scores will be unreliable. Fix: call "
+                "engine.re_embed_all(), or set "
+                "EmbeddingConfig(auto_migrate=True) to migrate "
+                "automatically on startup.",
+                mem_count, stored_type, stored_dims,
+                current_type, current_dims,
+            )
+
+    def _infer_embedder_type(self) -> str:
+        """Determine a stable type string for the current embedder."""
+        cls_name = type(self._embedder).__name__
+        if cls_name == "TransformerEmbedder":
+            return "transformer"
+        if cls_name == "BuiltinEmbedder":
+            return "builtin"
+        return cls_name
+
+    @staticmethod
+    def _create_emotion_detector(config: CortexConfig):
+        """Create an emotion detector from config, or None if disabled."""
+        if not config.emotion.auto_detect:
+            return None
+        if config.emotion.detector_type == "transformer":
+            try:
+                from .nlp.emotion import TransformerEmotionDetector
+                return TransformerEmotionDetector(
+                    model_name=config.emotion.transformer_model,
+                    device=config.emotion.transformer_device,
+                )
+            except (ImportError, OSError):
+                pass
+        from .nlp.emotion import BuiltinEmotionDetector
+        return BuiltinEmotionDetector()
+
+    @staticmethod
+    def _create_ner(config: CortexConfig):
+        """Create a SpacyNER instance if configured and available."""
+        if not config.ner.enabled:
+            return None
+        try:
+            from .nlp.ner import SpacyNER
+            return SpacyNER(model_name=config.ner.spacy_model)
+        except (ImportError, OSError):
+            return None
+
+    @staticmethod
+    def _create_embedder(config: CortexConfig) -> Embedder:
+        """Create an embedder from config settings."""
+        if config.embedding.embedder_type == "transformer":
+            from .embedding.transformer import TransformerEmbedder
+            return TransformerEmbedder(
+                model_name=config.embedding.transformer_model,
+                device=config.embedding.transformer_device,
+            )
+        return BuiltinEmbedder(
+            dimensions=config.embedding.dimensions,
+            num_hash_features=config.embedding.num_hash_features,
+            ngram_range=config.embedding.ngram_range,
+            use_bigrams=config.embedding.use_word_bigrams,
+            seed=config.embedding.hash_seed,
         )
+
+    def _re_embed_batch(
+        self,
+        mems: list[Memory],
+        texts: list[str],
+        has_batch_embed: bool,
+        stats: dict[str, Any],
+        logger: logging.Logger,
+    ) -> None:
+        """Re-embed a batch of memories and persist them."""
+        try:
+            if has_batch_embed:
+                embeddings = self._embedder.embed_batch(texts)
+                for mem, text, emb in zip(mems, texts, embeddings):
+                    mem.embedding = emb
+                    self._embedder.update_idf(text)
+                    stats["re_embedded"] += 1
+            else:
+                for mem, text in zip(mems, texts):
+                    mem.embedding = self._embedder.embed(text)
+                    self._embedder.update_idf(text)
+                    stats["re_embedded"] += 1
+            self._storage.update_memories_batch(mems)
+        except Exception as exc:
+            for mem, text in zip(mems, texts):
+                try:
+                    mem.embedding = self._embedder.embed(text)
+                    self._embedder.update_idf(text)
+                    self._storage.update_memories_batch([mem])
+                    stats["re_embedded"] += 1
+                except Exception as inner_exc:
+                    stats["errors"] += 1
+                    detail = f"{mem.id}: {type(inner_exc).__name__}: {inner_exc}"
+                    if len(stats["error_details"]) < 50:
+                        stats["error_details"].append(detail)
+                    logger.warning(
+                        "re_embed_all failed on memory %s: %s", mem.id, inner_exc,
+                    )
+
+    def _auto_associate(self, memory: Memory) -> None:
+        """Automatically create associations for a new memory.
+
+        Uses a session-scoped ring buffer instead of querying the DB
+        each time. The ring is seeded from DB at start_session() and
+        updated as new memories are stored.
+        """
         self._graph.auto_associate(
             new_memory=memory,
-            recent_memories=recent,
+            recent_memories=list(self._recent_memories_ring),
             embedder=self._embedder,
         )
+        self._recent_memories_ring.append(memory)
 
     # ========== Context Manager ==========
 

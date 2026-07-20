@@ -7,9 +7,13 @@ This module helps measure and enforce that constraint.
 
 from __future__ import annotations
 
+import logging
 import time
+from collections import deque
 from contextlib import contextmanager
 from typing import Generator
+
+logger = logging.getLogger(__name__)
 
 
 @contextmanager
@@ -29,22 +33,21 @@ def timer(label: str = "", warn_ms: float = 1000) -> Generator[dict, None, None]
         elapsed = (time.perf_counter() - start) * 1000
         result["elapsed_ms"] = elapsed
         if warn_ms and elapsed > warn_ms:
-            print(f"[SLOW] {label}: {elapsed:.1f}ms (threshold: {warn_ms}ms)")
+            logger.warning(
+                "%s: %.1fms (threshold: %.0fms)", label, elapsed, warn_ms,
+            )
 
 
 class PerformanceTracker:
     """Track timing statistics across multiple operations."""
 
     def __init__(self) -> None:
-        self._timings: dict[str, list[float]] = {}
+        self._timings: dict[str, deque[float]] = {}
 
     def record(self, operation: str, elapsed_ms: float) -> None:
         if operation not in self._timings:
-            self._timings[operation] = []
+            self._timings[operation] = deque(maxlen=1000)
         self._timings[operation].append(elapsed_ms)
-        # Keep only last 1000 measurements
-        if len(self._timings[operation]) > 1000:
-            self._timings[operation] = self._timings[operation][-1000:]
 
     def stats(self, operation: str) -> dict[str, float]:
         """Get min/max/avg/p95 for an operation."""

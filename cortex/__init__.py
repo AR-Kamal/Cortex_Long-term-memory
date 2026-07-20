@@ -35,7 +35,18 @@ from .types import (
     ConversationTurn,
     RetrievalResult,
 )
-from .protocols import Embedder, StorageBackend
+from .protocols import Embedder, LLMProvider, StorageBackend
+from .embedding import BuiltinEmbedder
+
+try:
+    from .embedding import TransformerEmbedder
+except ImportError:
+    pass
+
+try:
+    from .nlp import SpacyNER
+except (ImportError, Exception):
+    pass
 from .sub_apis import (
     IdentityAPI,
     PeopleAPI,
@@ -72,5 +83,9 @@ __all__ = [
     "RapportAPI",
     "ContextAPI",
     "Embedder",
+    "LLMProvider",
     "StorageBackend",
+    "BuiltinEmbedder",
+    "TransformerEmbedder",
+    "SpacyNER",
 ]

@@ -20,12 +20,24 @@ from __future__ import annotations
 
 import time
 from collections import Counter
-from typing import Optional
 
 from ..types import (
     EmotionalState, EmotionalTone, Memory, MemoryType,
 )
 from ..protocols import StorageBackend
+from ..utils.text import extract_keywords
+
+
+_TONE_STATES: dict[EmotionalTone, EmotionalState] = {
+    EmotionalTone.JOY: EmotionalState(valence=0.8, arousal=0.6, tone=EmotionalTone.JOY),
+    EmotionalTone.SADNESS: EmotionalState(valence=-0.7, arousal=0.3, tone=EmotionalTone.SADNESS),
+    EmotionalTone.ANGER: EmotionalState(valence=-0.6, arousal=0.8, tone=EmotionalTone.ANGER),
+    EmotionalTone.FEAR: EmotionalState(valence=-0.5, arousal=0.7, tone=EmotionalTone.FEAR),
+    EmotionalTone.SURPRISE: EmotionalState(valence=0.2, arousal=0.8, tone=EmotionalTone.SURPRISE),
+    EmotionalTone.TRUST: EmotionalState(valence=0.6, arousal=0.3, tone=EmotionalTone.TRUST),
+    EmotionalTone.ANTICIPATION: EmotionalState(valence=0.4, arousal=0.6, tone=EmotionalTone.ANTICIPATION),
+    EmotionalTone.NEUTRAL: EmotionalState(valence=0.0, arousal=0.1, tone=EmotionalTone.NEUTRAL),
+}
 
 
 class EmotionalLayer:
@@ -47,8 +59,6 @@ class EmotionalLayer:
         These are the building blocks for understanding the user's
         emotional patterns.
         """
-        from ..utils.text import extract_keywords
-
         keywords = extract_keywords(content, top_k=10)
         tags = {emotion.tone.value} | set(keywords[:5])
 
@@ -79,8 +89,10 @@ class EmotionalLayer:
         """Build an emotional profile — what's the user's typical emotional state?
 
         Returns a distribution over emotional tones.
+        Uses 200 most recent memories — older ones contribute
+        negligible weight due to exponential recency decay.
         """
-        history = self.get_emotional_history(user_id=user_id, limit=500)
+        history = self.get_emotional_history(user_id=user_id, limit=200)
         if not history:
             return {tone.value: 0.0 for tone in EmotionalTone}
 
@@ -100,10 +112,10 @@ class EmotionalLayer:
         if total_weight == 0:
             return {tone.value: 0.0 for tone in EmotionalTone}
 
-        return {
-            tone: count / total_weight
-            for tone, count in tone_weights.items()
-        }
+        profile = {tone.value: 0.0 for tone in EmotionalTone}
+        for tone_val, weight in tone_weights.items():
+            profile[tone_val] = weight / total_weight
+        return profile
 
     def find_similar_moments(
         self,
@@ -114,8 +126,19 @@ class EmotionalLayer:
         """Find past moments with similar emotional states.
 
         "I remember you felt this way when..."
+        Pre-filters by valence range to avoid scanning all emotional memories.
         """
-        history = self.get_emotional_history(user_id=user_id, limit=500)
+        margin = 0.6
+        valence_range = (emotion.valence - margin, emotion.valence + margin)
+        if hasattr(self.storage, "get_emotional_memories_filtered"):
+            history = self.storage.get_emotional_memories_filtered(
+                user_id=user_id,
+                valence_range=valence_range,
+                limit=200,
+            )
+        else:
+            history = self.get_emotional_history(user_id=user_id, limit=500)
+
         scored = []
         for mem in history:
             sim = emotion.similarity(mem.emotion)
@@ -133,16 +156,24 @@ class EmotionalLayer:
         """Identify what topics/keywords tend to trigger a specific emotion.
 
         Returns a list of trigger keywords, most frequent first.
+        Pre-filters by tone to avoid loading all emotional memories.
         """
-        history = self.get_emotional_history(user_id=user_id, limit=500)
-        matching = [m for m in history if m.emotion.tone == tone]
+        if hasattr(self.storage, "get_emotional_memories_filtered"):
+            matching = self.storage.get_emotional_memories_filtered(
+                user_id=user_id,
+                tone=tone.value,
+                limit=500,
+            )
+        else:
+            history = self.get_emotional_history(user_id=user_id, limit=500)
+            matching = [m for m in history if m.emotion.tone == tone]
 
         keyword_counts: Counter = Counter()
         for mem in matching:
             keyword_counts.update(mem.tags)
             trigger = mem.metadata.get("trigger")
             if trigger:
-                keyword_counts[trigger] += 2  # Explicit triggers weighted double
+                keyword_counts[trigger] += 2
 
         return [kw for kw, _ in keyword_counts.most_common(10)]
 
@@ -159,10 +190,8 @@ class EmotionalLayer:
         """
         biases: dict[str, float] = {}
         for tone in EmotionalTone:
-            # Congruent emotions get a boost
-            tone_state = self._tone_to_state(tone)
+            tone_state = _TONE_STATES[tone]
             congruence = current_emotion.similarity(tone_state)
-            # Mild bias (not too strong, or we'd create echo chambers)
             biases[tone.value] = 0.8 + 0.4 * congruence
 
         return biases
@@ -170,15 +199,4 @@ class EmotionalLayer:
     @staticmethod
     def _tone_to_state(tone: EmotionalTone) -> EmotionalState:
         """Map discrete tones to valence/arousal coordinates."""
-        mapping = {
-            EmotionalTone.JOY: (0.8, 0.6),
-            EmotionalTone.SADNESS: (-0.7, 0.3),
-            EmotionalTone.ANGER: (-0.6, 0.8),
-            EmotionalTone.FEAR: (-0.5, 0.7),
-            EmotionalTone.SURPRISE: (0.2, 0.8),
-            EmotionalTone.TRUST: (0.6, 0.3),
-            EmotionalTone.ANTICIPATION: (0.4, 0.6),
-            EmotionalTone.NEUTRAL: (0.0, 0.1),
-        }
-        v, a = mapping.get(tone, (0.0, 0.1))
-        return EmotionalState(valence=v, arousal=a, tone=tone)
+        return _TONE_STATES.get(tone, _TONE_STATES[EmotionalTone.NEUTRAL])
