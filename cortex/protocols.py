@@ -153,9 +153,10 @@ class StorageBackend(Protocol):
         self, user_id: str = "default",
         start_time: float | None = None,
         end_time: float | None = None,
-        limit: int = 50, include_archived: bool = False,
+        limit: int = 50,
+        include_archived: bool = False,
+        memory_type: MemoryType | None = None,
     ) -> list[Memory]: ...
-
     # --- Sessions ---
 
     def get_session_history(

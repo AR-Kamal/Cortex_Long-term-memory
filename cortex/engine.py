@@ -48,6 +48,7 @@ from .sub_apis import (
     ForgettingAPI, ProactiveAPI, RapportAPI, ContextAPI,
 )
 from .utils.timing import timer, PerformanceTracker
+from .utils.ambient import is_ambient_memory, text_contains_ambient_marker
 
 
 class CortexEngine:
@@ -425,7 +426,8 @@ class CortexEngine:
             # but skip noise ("lol", "hi") — add_turn marks noise via
             # metadata before returning None.
             is_noise = turn.metadata.get("importance_signals") == ["noise"]
-            if role == "user" and not is_noise:
+            is_ambient = bool(turn.metadata.get("ambient"))
+            if role == "user" and not is_noise and not is_ambient:
                 self._relationships.extract_and_store(
                     content, user_id=self.config.user_id,
                 )
@@ -442,7 +444,7 @@ class CortexEngine:
                 self._auto_associate(immediate_memory)
 
                 # Store emotional marker if emotionally significant
-                if emotion and emotion.intensity() > 0.3:
+                if not is_ambient and emotion and emotion.intensity() > 0.3:
                     self._emotional.store_emotional_marker(
                         content=content,
                         emotion=emotion,
@@ -533,7 +535,10 @@ class CortexEngine:
             )
 
         self._perf.record("recall", t["elapsed_ms"])
-        return results
+        return [
+            result for result in results
+            if not is_ambient_memory(result.memory)
+        ]
 
     def recall_context(
         self,
@@ -567,23 +572,61 @@ class CortexEngine:
         start_time: float | None = None,
         end_time: float | None = None,
         limit: int = 20,
+        memory_type: MemoryType | None = None,
     ) -> list[Memory]:
         """Recall memories from a specific time window.
 
         For "what did we talk about last week?" type queries.
         """
-        return self._storage.search_by_time_window(
-            user_id=self.config.user_id,
-            start_time=start_time,
-            end_time=end_time,
-            limit=limit,
-        )
+        if memory_type is None:
+            memories = self._storage.search_by_time_window(
+                user_id=self.config.user_id,
+                start_time=start_time,
+                end_time=end_time,
+                limit=limit,
+            )
+            return [
+                memory for memory in memories
+                if not is_ambient_memory(memory)
+            ][:limit]
+        try:
+            memories = self._storage.search_by_time_window(
+                user_id=self.config.user_id,
+                start_time=start_time,
+                end_time=end_time,
+                limit=limit,
+                memory_type=memory_type,
+            )
+            return [
+                memory for memory in memories
+                if not is_ambient_memory(memory)
+            ][:limit]
+        except TypeError as exc:
+            if "memory_type" not in str(exc):
+                raise
+            # Backward compatibility for third-party backends implementing
+            # the pre-0.5 protocol: scan a bounded window and filter locally.
+            fallback_limit = min(max(limit * 10, 200), 1000)
+            memories = self._storage.search_by_time_window(
+                user_id=self.config.user_id,
+                start_time=start_time,
+                end_time=end_time,
+                limit=fallback_limit,
+            )
+            return [
+                memory for memory in memories
+                if (memory.memory_type == memory_type
+                    and not is_ambient_memory(memory))
+            ][:limit]
 
     def recall_session(self, session_id: str) -> list[Memory]:
         """Recall all memories from a specific conversation session."""
-        return self._storage.get_memories_by_session(
-            session_id=session_id, user_id=self.config.user_id,
-        )
+        return [
+            memory for memory in self._storage.get_memories_by_session(
+                session_id=session_id, user_id=self.config.user_id,
+            )
+            if not is_ambient_memory(memory)
+        ]
 
     def get_session_history(self, limit: int = 50) -> list[dict]:
         """Get chronological list of past conversation sessions.
@@ -945,6 +988,8 @@ class CortexEngine:
         current_emotion: EmotionalState | None = None,
         max_tokens: int = 3000,
         include_proactive: bool = True,
+        include_recent: bool = False,
+        recent_limit: int = 8,
     ) -> str:
         """Build a comprehensive memory context for LLM prompting.
 
@@ -952,16 +997,42 @@ class CortexEngine:
         this compiles ALL relevant memory types into one coherent context:
         - AI identity traits (who am I?)
         - User profile facts (who is the user?)
+        - Bounded recent addressed turns (what happened just now?)
         - Relationship info for mentioned people
         - Relevant episodic memories (what happened before?)
         - Emotional context (how is the user feeling?)
         - Mood trend (how have they been feeling lately?)
         - Proactive suggestions (what could I bring up?)
 
-        Prioritized and trimmed to fit within the token budget.
+        Prioritized, deduplicated, and trimmed to fit within the token budget.
+        Ambient observations are retained in storage but never emitted here.
         """
+        max_chars = max(0, max_tokens * 4)  # ~4 chars per token
+        if max_chars < len("[Memory context:]"):
+            return ""
+
         with timer("build_context", warn_ms=3000) as t:
             sections: list[tuple[str, str, int]] = []  # (label, content, priority)
+            selected_memory_lines: set[str] = set()
+
+            def context_line_key(line: str) -> str:
+                normalized = line.strip().casefold()
+                if normalized.startswith("- "):
+                    normalized = normalized[2:].lstrip()
+                if normalized.startswith(("user:", "assistant:")):
+                    normalized = normalized.split(":", 1)[1].lstrip()
+                return " ".join(normalized.split())
+
+            def is_ambient_line(line: str) -> bool:
+                return text_contains_ambient_marker(line)
+
+            def memory_has_ambient(memory: Memory) -> bool:
+                return is_ambient_memory(memory)
+
+            def safe_memory_content(memory: Memory) -> str:
+                if memory_has_ambient(memory):
+                    return ""
+                return memory.summary or memory.content[:150]
 
             # Pre-fetch shared data to avoid redundant DB queries.
             # recall() internally fetches rapport_level and topic_boosts,
@@ -982,20 +1053,76 @@ class CortexEngine:
 
             # 2. User profile facts
             profile = self.get_user_profile()
+            profile_lines: list[str] = []
             if profile:
-                profile_lines = []
                 for category, facts in profile.items():
                     for fact in facts[:5]:
                         profile_lines.append(f"- {fact}")
-                if profile_lines:
-                    sections.append((
-                        "Known facts about user",
-                        "\n".join(profile_lines),
-                        90,
-                    ))
 
-            # 3. Relevant recalled memories (use retriever directly
-            #    with pre-fetched rapport/boosts to avoid re-fetching)
+            # 3. Select recent turns before semantic memories so an
+            # overlapping retrieval result cannot displace explicit recency.
+            newest_lines: list[str] = []
+            recent_line_keys: set[str] = set()
+            recent_limit = max(0, min(recent_limit, 50))
+            if include_recent and recent_limit > 0:
+                recent_memories = self.recall_time_window(
+                    limit=recent_limit * 4,
+                    memory_type=MemoryType.EPISODIC,
+                )
+                sessions: dict[str, list[Memory]] = {}
+                for memory in recent_memories:
+                    if (memory.memory_type != MemoryType.EPISODIC
+                            or memory_has_ambient(memory)):
+                        continue
+                    session_key = memory.session_id or memory.id
+                    sessions.setdefault(session_key, []).append(memory)
+
+                ordered_sessions = sorted(
+                    sessions.values(),
+                    key=lambda memories: max(m.created_at for m in memories),
+                    reverse=True,
+                )
+                for memories in ordered_sessions:
+                    # Immediate-encode records may duplicate a line already
+                    # present in a consolidated segment. Drop only those exact
+                    # duplicates before applying timestamp order; a newer
+                    # unique single turn must still outrank an older segment.
+                    consolidated_line_keys = {
+                        context_line_key(line)
+                        for memory in memories
+                        if len(memory.content.splitlines()) > 1
+                        for line in memory.content.splitlines()
+                        if context_line_key(line)
+                    }
+                    memories = [
+                        memory for memory in memories
+                        if (len(memory.content.splitlines()) > 1
+                            or context_line_key(memory.content)
+                            not in consolidated_line_keys)
+                    ]
+                    memories.sort(
+                        key=lambda memory: memory.created_at,
+                        reverse=True,
+                    )
+                    for memory in memories:
+                        for line in reversed(memory.content.splitlines()):
+                            content = line.strip()
+                            if is_ambient_line(content):
+                                continue
+                            normalized = context_line_key(content)
+                            if not normalized or normalized in recent_line_keys:
+                                continue
+                            recent_line_keys.add(normalized)
+                            newest_lines.append(content)
+                            if len(newest_lines) >= recent_limit:
+                                break
+                        if len(newest_lines) >= recent_limit:
+                            break
+                    if len(newest_lines) >= recent_limit:
+                        break
+
+            # 4. Relevant recalled memories (use retriever directly
+            #    with pre-fetched rapport/boosts to avoid re-fetching).
             results = self._retriever.recall(
                 query=query,
                 user_id=self.config.user_id,
@@ -1006,16 +1133,56 @@ class CortexEngine:
             )
             if results:
                 mem_lines = []
-                for r in results:
-                    content = r.memory.summary or r.memory.content[:150]
-                    mem_lines.append(f"- {content}")
+                for result in results:
+                    content = safe_memory_content(result.memory)
+                    unique_lines = []
+                    for line in content.splitlines():
+                        if is_ambient_line(line):
+                            continue
+                        line_key = context_line_key(line)
+                        if (not line_key or line_key in recent_line_keys
+                                or line_key in selected_memory_lines):
+                            continue
+                        selected_memory_lines.add(line_key)
+                        unique_lines.append(line)
+                    if unique_lines:
+                        unique_content = "\n".join(unique_lines)
+                        mem_lines.append(f"- {unique_content}")
+                if mem_lines:
+                    sections.append((
+                        "Relevant memories",
+                        "\n".join(mem_lines),
+                        95,
+                    ))
+
+            # Broad profile data is useful, but never repeat a fact already
+            # selected by query relevance or recent-conversation context.
+            unique_profile_lines = [
+                line for line in profile_lines
+                if (not is_ambient_line(line)
+                    and context_line_key(line) not in selected_memory_lines
+                    and context_line_key(line) not in recent_line_keys)
+            ]
+            if unique_profile_lines:
+                selected_memory_lines.update(
+                    context_line_key(line) for line in unique_profile_lines
+                )
                 sections.append((
-                    "Relevant memories",
-                    "\n".join(mem_lines),
-                    80,
+                    "Known facts about user",
+                    "\n".join(unique_profile_lines),
+                    90,
                 ))
 
-            # 4. People mentioned in current query
+            # 5. Render the selected recent turns inside the same budget.
+            if newest_lines:
+                newest_lines.reverse()
+                sections.append((
+                    "Recent conversation (most recent last)",
+                    "\n---\n".join(newest_lines),
+                    96,
+                ))
+
+            # 6. People mentioned in current query
             people_context = self._extract_people_context(query)
             if people_context:
                 sections.append(("People mentioned", people_context, 75))
@@ -1096,35 +1263,90 @@ class CortexEngine:
                     mood_trend=mood_trend.get("trend"),
                 )
                 if suggestions:
-                    sug_lines = [
-                        self._proactive.format_suggestion(s)
-                        for s in suggestions
-                    ]
-                    sections.append((
-                        "You could mention",
-                        "\n".join(sug_lines),
-                        50,
-                    ))
+                    selected_keys = selected_memory_lines | recent_line_keys
+                    sug_lines = []
+                    for suggestion in suggestions:
+                        memory = suggestion.get("memory")
+                        if memory and memory_has_ambient(memory):
+                            continue
+                        formatted = self._proactive.format_suggestion(suggestion)
+                        suggestion_key = context_line_key(formatted)
+                        overlaps_selected = any(
+                            min(len(memory_key), len(suggestion_key)) >= 16
+                            and (memory_key in suggestion_key
+                                 or suggestion_key in memory_key)
+                            for memory_key in selected_keys
+                        )
+                        if not overlaps_selected:
+                            sug_lines.append(formatted)
+                    if sug_lines:
+                        sections.append((
+                            "You could mention",
+                            "\n".join(sug_lines),
+                            50,
+                        ))
 
-            # Compile sections within token budget (priority order)
+            # Compile sections within token budget (priority order). Apply one
+            # final output-boundary dedup pass so calendar, people, identity,
+            # mood, profile, recent, and retrieval cannot repeat each other.
             sections.sort(key=lambda s: s[2], reverse=True)
-            max_chars = max_tokens * 4  # ~4 chars per token
-
             parts = ["[Memory context:]"]
             total_chars = len(parts[0])
+            rendered_line_keys: set[str] = set()
 
             for label, content, _priority in sections:
-                section_text = f"\n[{label}:]\n{content}"
+                unique_lines: list[str] = []
+                for line in content.splitlines():
+                    stripped = line.strip()
+                    if not stripped:
+                        continue
+                    if stripped == "---":
+                        unique_lines.append(stripped)
+                        continue
+                    if is_ambient_line(stripped):
+                        continue
+                    line_key = context_line_key(stripped)
+                    overlaps_rendered = any(
+                        min(len(line_key), len(rendered_key)) >= 16
+                        and (line_key in rendered_key or rendered_key in line_key)
+                        for rendered_key in rendered_line_keys
+                    )
+                    if not line_key or line_key in rendered_line_keys or overlaps_rendered:
+                        continue
+                    rendered_line_keys.add(line_key)
+                    unique_lines.append(line)
+                if not unique_lines:
+                    continue
+                section_text = f"\n[{label}:]\n" + "\n".join(unique_lines)
                 if total_chars + len(section_text) > max_chars:
-                    remaining = max_chars - total_chars - len(f"\n[{label}:]\n")
+                    header = f"\n[{label}:]\n"
+                    remaining = max_chars - total_chars - len(header)
                     if remaining > 50:
-                        parts.append(f"\n[{label}:]\n{content[:remaining]}...")
+                        if label == "Recent conversation (most recent last)":
+                            separator = "\n---\n"
+                            omitted = "...\n---\n"
+                            available = remaining - len(omitted)
+                            kept: list[str] = []
+                            used = 0
+                            for chunk in reversed(content.split(separator)):
+                                cost = len(chunk) + (len(separator) if kept else 0)
+                                if used + cost > available:
+                                    break
+                                kept.append(chunk)
+                                used += cost
+                            if kept:
+                                trimmed = omitted + separator.join(reversed(kept))
+                            else:
+                                trimmed = f"{content[:remaining - 3]}..."
+                            parts.append(f"{header}{trimmed}")
+                        else:
+                            parts.append(f"{header}{content[:remaining - 3]}...")
                         total_chars = max_chars
                     continue
                 parts.append(section_text)
                 total_chars += len(section_text)
 
-            context = "\n".join(parts)
+            context = "".join(parts)
 
         self._perf.record("build_context", t["elapsed_ms"])
         return context
@@ -1195,7 +1417,8 @@ class CortexEngine:
     ) -> list[Memory]:
         """Search memories that contain all specified tags."""
         try:
-            return self._storage.search_by_tags(
+            search_by_tags = getattr(self._storage, "search_by_tags")
+            memories = search_by_tags(
                 tags, user_id=self.config.user_id, limit=limit,
             )
         except AttributeError:
@@ -1203,7 +1426,11 @@ class CortexEngine:
                 user_id=self.config.user_id, limit=limit * 5,
             )
             tag_set = set(tags)
-            return [m for m in all_mems if tag_set <= m.tags][:limit]
+            memories = [m for m in all_mems if tag_set <= m.tags]
+        return [
+            memory for memory in memories
+            if not is_ambient_memory(memory)
+        ][:limit]
 
     # ========== Maintenance ==========
 

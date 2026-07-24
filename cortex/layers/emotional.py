@@ -21,12 +21,15 @@ from __future__ import annotations
 import time
 from collections import Counter
 
-from ..types import (
-    EmotionalState, EmotionalTone, Memory, MemoryType,
-)
 from ..protocols import StorageBackend
+from ..types import (
+    EmotionalState,
+    EmotionalTone,
+    Memory,
+    MemoryType,
+)
+from ..utils.ambient import is_ambient_memory
 from ..utils.text import extract_keywords
-
 
 _TONE_STATES: dict[EmotionalTone, EmotionalState] = {
     EmotionalTone.JOY: EmotionalState(valence=0.8, arousal=0.6, tone=EmotionalTone.JOY),
@@ -81,9 +84,12 @@ class EmotionalLayer:
         self, user_id: str = "default", limit: int = 100
     ) -> list[Memory]:
         """Get the user's emotional history (most recent first)."""
-        return self.storage.get_memories_by_type(
-            MemoryType.EMOTIONAL, user_id=user_id, limit=limit
-        )
+        return [
+            memory for memory in self.storage.get_memories_by_type(
+                MemoryType.EMOTIONAL, user_id=user_id, limit=limit,
+            )
+            if not is_ambient_memory(memory)
+        ]
 
     def get_emotional_profile(self, user_id: str = "default") -> dict[str, float]:
         """Build an emotional profile — what's the user's typical emotional state?
@@ -141,6 +147,8 @@ class EmotionalLayer:
 
         scored = []
         for mem in history:
+            if is_ambient_memory(mem):
+                continue
             sim = emotion.similarity(mem.emotion)
             if sim > 0.4:
                 scored.append((mem, sim))
@@ -170,6 +178,8 @@ class EmotionalLayer:
 
         keyword_counts: Counter = Counter()
         for mem in matching:
+            if is_ambient_memory(mem):
+                continue
             keyword_counts.update(mem.tags)
             trigger = mem.metadata.get("trigger")
             if trigger:

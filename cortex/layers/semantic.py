@@ -27,10 +27,12 @@ from __future__ import annotations
 
 import time
 
-from ..types import Memory, MemoryType
 from ..protocols import Embedder, StorageBackend
 from ..retrieval.vector_index import vector_search
-from ..utils.text import extract_keywords, text_similarity_quick as text_similarity
+from ..types import Memory, MemoryType
+from ..utils.ambient import is_ambient_memory
+from ..utils.text import extract_keywords
+from ..utils.text import text_similarity_quick as text_similarity
 
 _INTERNAL_TAGS = frozenset({
     "__mood_snapshot__", "__calendar_event__", "__identity__", "__relationship__",
@@ -256,7 +258,7 @@ class SemanticLayer:
         results = []
         for mem_id, score in top_fused:
             mem = memories_batch.get(mem_id)
-            if mem:
+            if mem and not is_ambient_memory(mem):
                 results.append((mem, score))
 
         return results
@@ -277,7 +279,8 @@ class SemanticLayer:
             ]
         return [
             mem for mem in candidates
-            if (mem.memory_type == MemoryType.SEMANTIC
+            if (not is_ambient_memory(mem)
+                and mem.memory_type == MemoryType.SEMANTIC
                 and (category in mem.tags
                      or mem.metadata.get("category") == category))
         ][:limit]
@@ -295,6 +298,8 @@ class SemanticLayer:
 
         profile: dict[str, list[str]] = {}
         for fact in all_facts:
+            if is_ambient_memory(fact):
+                continue
             if fact.metadata.get("superseded"):
                 continue
             if fact.tags & _INTERNAL_TAGS:
@@ -320,7 +325,9 @@ class SemanticLayer:
         )
         all_facts = [
             m for m in all_semantic
-            if not (m.tags & _INTERNAL_TAGS) and not m.metadata.get("identity")
+            if (not is_ambient_memory(m)
+                and not (m.tags & _INTERNAL_TAGS)
+                and not m.metadata.get("identity"))
         ]
 
         # Group by category — duplicates can only exist within the same category

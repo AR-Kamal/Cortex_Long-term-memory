@@ -24,7 +24,12 @@ import time
 from collections import defaultdict
 from typing import TYPE_CHECKING
 
-from ..types import Memory, MemoryType, Association, AssociationType
+from ..layers.semantic import SemanticLayer
+from ..protocols import Embedder, LLMProvider, StorageBackend
+from ..types import AssociationType, Memory, MemoryType
+from ..utils.ambient import is_ambient_memory
+from ..utils.text import compress_text, extract_keywords
+from .llm_extract import extract_facts_with_llm
 
 _ASSOC_DECAY_RATES = {
     AssociationType.TEMPORAL: 0.85,
@@ -34,10 +39,6 @@ _ASSOC_DECAY_RATES = {
     AssociationType.IDENTITY: 1.0,
     AssociationType.CONTRAST: 0.95,
 }
-from ..protocols import Embedder, LLMProvider, StorageBackend
-from ..layers.semantic import SemanticLayer
-from ..utils.text import extract_keywords, compress_text
-from .llm_extract import extract_facts_with_llm
 
 if TYPE_CHECKING:
     from ..layers.identity import IdentityLayer
@@ -114,6 +115,7 @@ class MemoryConsolidator:
         episodes = [
             e for e in all_episodes
             if not e.metadata.get("consolidated")
+            and not is_ambient_memory(e)
             and (now_ts - e.metadata.get("reviewed_at", 0)) > review_cooldown
         ]
         stats["episodes_processed"] = len(episodes)

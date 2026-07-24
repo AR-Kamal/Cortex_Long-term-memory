@@ -30,7 +30,7 @@ from typing import Any
 from .config import CortexConfig
 from .engine import CortexEngine
 from .protocols import Embedder, StorageBackend
-from .types import EmotionalState, EmotionalTone, Memory, RetrievalResult
+from .types import EmotionalState, EmotionalTone, Memory, MemoryType, RetrievalResult
 
 
 # ========== Async Sub-API Wrappers ==========
@@ -327,9 +327,11 @@ class AsyncCortexEngine:
         start_time: float | None = None,
         end_time: float | None = None,
         limit: int = 20,
+        memory_type: MemoryType | None = None,
     ) -> list[Memory]:
         return await asyncio.to_thread(
-            self._engine.recall_time_window, start_time, end_time, limit,
+            self._engine.recall_time_window,
+            start_time, end_time, limit, memory_type,
         )
 
     async def recall_session(self, session_id: str) -> list[Memory]:
@@ -506,10 +508,13 @@ class AsyncCortexEngine:
         current_emotion: EmotionalState | None = None,
         max_tokens: int = 3000,
         include_proactive: bool = True,
+        include_recent: bool = False,
+        recent_limit: int = 8,
     ) -> str:
         return await asyncio.to_thread(
             self._engine.build_context,
             query, current_emotion, max_tokens, include_proactive,
+            include_recent, recent_limit,
         )
 
     # ========== Tag Search ==========
