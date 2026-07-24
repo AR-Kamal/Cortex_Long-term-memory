@@ -27,9 +27,10 @@ from __future__ import annotations
 import time
 from typing import TYPE_CHECKING
 
-from ..types import EmotionalState, Memory, MemoryType
 from ..protocols import Embedder, StorageBackend
 from ..retrieval.vector_index import vector_search
+from ..types import EmotionalState, MemoryType
+from ..utils.ambient import is_ambient_memory
 from ..utils.text import extract_keywords
 
 if TYPE_CHECKING:
@@ -124,6 +125,8 @@ class ProactiveMemory:
         for mem_id, info in candidates.items():
             mem = memories_batch.get(mem_id)
             if not mem or mem.user_id != user_id:
+                continue
+            if is_ambient_memory(mem):
                 continue
 
             score = info["relevance"]
@@ -254,6 +257,8 @@ class ProactiveMemory:
             mood_caution = mood_trend in ("declining", "volatile")
 
             for mem in memories:
+                if is_ambient_memory(mem):
+                    continue
                 score = 0.0
                 reasons = []
 

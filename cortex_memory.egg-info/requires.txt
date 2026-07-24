@@ -1,6 +1,0 @@
-
-[fast]
-numpy>=1.20
-
-[transformers]
-sentence-transformers>=2.0

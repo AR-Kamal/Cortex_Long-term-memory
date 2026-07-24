@@ -22,10 +22,10 @@ from __future__ import annotations
 import re
 import time
 
-from ..types import Memory, MemoryType
 from ..protocols import Embedder, StorageBackend
+from ..types import Memory, MemoryType
+from ..utils.ambient import is_ambient_memory
 from ..utils.text import extract_keywords
-
 
 _CALENDAR_TAG = "__calendar_event__"
 
@@ -144,7 +144,7 @@ class CalendarAwareness:
             [_CALENDAR_TAG], user_id=user_id, limit=200,
             memory_type=MemoryType.SEMANTIC,
         )
-        return [mem for mem, _score in results]
+        return [mem for mem, _score in results if not is_ambient_memory(mem)]
 
     def get_upcoming_events(
         self,

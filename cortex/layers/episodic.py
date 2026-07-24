@@ -18,9 +18,10 @@ For an entertainment AI, episodic memories are things like:
 
 from __future__ import annotations
 
-from ..types import Memory, MemoryType, EmotionalState
 from ..protocols import Embedder, StorageBackend
 from ..retrieval.vector_index import vector_search
+from ..types import EmotionalState, Memory, MemoryType
+from ..utils.ambient import is_ambient_memory
 from ..utils.text import extract_keywords
 
 
@@ -126,7 +127,7 @@ class EpisodicLayer:
         results = []
         for mem_id, score in top_fused:
             mem = memories_batch.get(mem_id)
-            if mem:
+            if mem and not is_ambient_memory(mem):
                 results.append((mem, score))
 
         return results
@@ -141,7 +142,10 @@ class EpisodicLayer:
         memories = self.storage.get_recent_memories(
             user_id=user_id, limit=limit, session_id=session_id
         )
-        return [m for m in memories if m.memory_type == MemoryType.EPISODIC]
+        return [
+            m for m in memories
+            if m.memory_type == MemoryType.EPISODIC and not is_ambient_memory(m)
+        ]
 
     def search_by_emotion(
         self,
@@ -171,6 +175,8 @@ class EpisodicLayer:
 
         scored = []
         for mem in all_memories:
+            if is_ambient_memory(mem):
+                continue
             emo_sim = target_emotion.similarity(mem.emotion)
             if emo_sim > 0.3:
                 scored.append((mem, emo_sim))
@@ -182,6 +188,9 @@ class EpisodicLayer:
         self, session_id: str, user_id: str = "default"
     ) -> list[Memory]:
         """Get all episodes from a specific conversation session."""
-        return self.storage.get_recent_memories(
-            user_id=user_id, session_id=session_id, limit=200
-        )
+        return [
+            memory for memory in self.storage.get_recent_memories(
+                user_id=user_id, session_id=session_id, limit=200,
+            )
+            if not is_ambient_memory(memory)
+        ]

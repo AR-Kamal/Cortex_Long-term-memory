@@ -38,9 +38,9 @@ import math
 import time
 from collections import Counter
 
-from ..types import Memory, MemoryType
 from ..protocols import StorageBackend
-
+from ..types import Memory, MemoryType
+from ..utils.ambient import is_ambient_memory
 
 # Disclosure depth signals — maps importance scorer signals to depth levels
 _DEPTH_SIGNALS = {
@@ -141,9 +141,19 @@ class RapportTracker:
             return self._cache[user_id]
 
         sessions = self.storage.get_session_history(user_id=user_id, limit=200)
-        all_memories = self.storage.get_recent_memories(
-            user_id=user_id, limit=300,
-        )
+        all_memories = [
+            memory for memory in self.storage.get_recent_memories(
+                user_id=user_id, limit=300,
+            )
+            if not is_ambient_memory(memory)
+        ]
+        visible_session_ids = {
+            memory.session_id for memory in all_memories if memory.session_id
+        }
+        sessions = [
+            session for session in sessions
+            if session.get("session_id") in visible_session_ids
+        ]
 
         if not sessions:
             return self._new_user_result()
@@ -178,10 +188,13 @@ class RapportTracker:
         emo_counts = self.storage.count_memories(user_id=user_id)
         emo_total = emo_counts.get("EMOTIONAL", 0)
         if emo_total > 0:
-            emotional_memories = self.storage.get_memories_by_type(
-                MemoryType.EMOTIONAL, user_id=user_id,
-                limit=min(emo_total, 200),
-            )
+            emotional_memories = [
+                memory for memory in self.storage.get_memories_by_type(
+                    MemoryType.EMOTIONAL, user_id=user_id,
+                    limit=min(emo_total, 200),
+                )
+                if not is_ambient_memory(memory)
+            ]
             negative = sum(1 for m in emotional_memories if m.emotion and m.emotion.valence < -0.2)
             total = len(emotional_memories)
             openness_score = min(1.0, (negative / max(total, 1)) * 2 + total / 50)
@@ -248,9 +261,12 @@ class RapportTracker:
         Shows when the user first shared each depth level.
         Early-exits once all 4 depth levels have been found.
         """
-        all_memories = self.storage.get_recent_memories(
-            user_id=user_id, limit=300,
-        )
+        all_memories = [
+            memory for memory in self.storage.get_recent_memories(
+                user_id=user_id, limit=300,
+            )
+            if not is_ambient_memory(memory)
+        ]
         all_memories.sort(key=lambda m: m.created_at)
 
         depth_names = {

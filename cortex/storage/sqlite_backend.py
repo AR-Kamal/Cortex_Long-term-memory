@@ -738,6 +738,7 @@ class SQLiteBackend:
         end_time: float | None = None,
         limit: int = 50,
         include_archived: bool = False,
+        memory_type: MemoryType | None = None,
     ) -> list[Memory]:
         """Search memories within a time window.
 
@@ -758,6 +759,9 @@ class SQLiteBackend:
         if end_time is not None:
             conditions.append("created_at <= ?")
             params.append(end_time)
+        if memory_type is not None:
+            conditions.append("memory_type = ?")
+            params.append(memory_type.name)
 
         params.append(limit)
         query = f"""SELECT * FROM memories

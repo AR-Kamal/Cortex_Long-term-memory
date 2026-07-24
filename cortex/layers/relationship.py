@@ -25,8 +25,9 @@ from __future__ import annotations
 import re
 import time
 
-from ..types import Memory, MemoryType
 from ..protocols import Embedder, StorageBackend
+from ..types import Memory, MemoryType
+from ..utils.ambient import is_ambient_memory
 from ..utils.text import extract_keywords
 
 # Invariant: all internal keyword lookups pass memory_type=MemoryType.SEMANTIC
@@ -213,6 +214,8 @@ class RelationshipTracker:
             memory_type=MemoryType.SEMANTIC,
         )
         for mem, _score in results:
+            if is_ambient_memory(mem):
+                continue
             if (mem.metadata.get("relationship_entry")
                     and mem.metadata.get("person_name", "").lower() == person_name.lower()):
                 return {
@@ -235,6 +238,8 @@ class RelationshipTracker:
         )
         people = []
         for mem, _score in results:
+            if is_ambient_memory(mem):
+                continue
             if mem.metadata.get("relationship_entry"):
                 people.append({
                     "name": mem.metadata.get("person_name", ""),
@@ -288,6 +293,8 @@ class RelationshipTracker:
             memory_type=MemoryType.SEMANTIC,
         )
         for mem, _score in results:
+            if is_ambient_memory(mem):
+                continue
             if (mem.metadata.get("relationship_entry")
                     and mem.metadata.get("person_name", "").lower() == person_name.lower()):
                 facts = mem.metadata.get("person_facts", [])
@@ -313,6 +320,8 @@ class RelationshipTracker:
         )
         scored = []
         for mem, _kw_score in results:
+            if is_ambient_memory(mem):
+                continue
             if mem.metadata.get("relationship_entry") and mem.embedding:
                 sim = self.embedder.similarity(query_emb, mem.embedding)
                 if sim > 0.2:

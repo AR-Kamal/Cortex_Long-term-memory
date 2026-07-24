@@ -24,10 +24,10 @@ from __future__ import annotations
 import time
 from collections import Counter
 
-from ..types import EmotionalState, EmotionalTone, Memory, MemoryType
 from ..protocols import StorageBackend
+from ..types import EmotionalState, EmotionalTone, Memory, MemoryType
+from ..utils.ambient import is_ambient_memory
 from ..utils.text import extract_keywords
-
 
 _MOOD_TAG = "__mood_snapshot__"
 
@@ -348,9 +348,13 @@ class MoodTracker:
         """Get mood snapshots within a time window."""
         cutoff = time.time() - (days * 86400)
         if hasattr(self.storage, "get_mood_snapshots"):
-            return self.storage.get_mood_snapshots(
-                user_id=user_id, since=cutoff, limit=500,
-            )
+            get_mood_snapshots = getattr(self.storage, "get_mood_snapshots")
+            return [
+                memory for memory in get_mood_snapshots(
+                    user_id=user_id, since=cutoff, limit=500,
+                )
+                if not is_ambient_memory(memory)
+            ]
         results = self.storage.search_by_keywords(
             [_MOOD_TAG], user_id=user_id, limit=500,
             include_archived=True,
@@ -358,5 +362,7 @@ class MoodTracker:
         )
         return [
             mem for mem, _score in results
-            if mem.metadata.get("mood_snapshot") and mem.created_at >= cutoff
+            if (not is_ambient_memory(mem)
+                and mem.metadata.get("mood_snapshot")
+                and mem.created_at >= cutoff)
         ]

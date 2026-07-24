@@ -11,10 +11,9 @@ that holds ~7 items and decides what gets encoded into long-term storage.
 
 from __future__ import annotations
 
-import time
-
+from ..importance import ImportanceScorer
 from ..types import ConversationTurn, EmotionalState, Memory, MemoryType
-from ..importance import ImportanceScorer, ImportanceResult
+from ..utils.ambient import text_contains_ambient_marker
 from ..utils.text import compress_text, extract_keywords
 
 
@@ -82,6 +81,22 @@ class SensoryBuffer:
         - HIGH → immediate encoding with boosted strength
         """
         turn.session_id = self._session_id
+
+        # Ambient observations are retained for audit/optional future use but
+        # must never be merged with addressed conversation or consolidated
+        # into profile, relationship, calendar, or proactive memory.
+        is_ambient = (
+            bool(turn.metadata.get("ambient"))
+            or bool(turn.metadata.get("quarantined"))
+            or text_contains_ambient_marker(turn.content)
+        )
+        if is_ambient:
+            turn.metadata["ambient"] = True
+            turn.metadata["quarantined"] = True
+            memory = self._turn_to_memory(turn)
+            memory.tags.add("__ambient__")
+            memory.base_strength = min(memory.base_strength, 0.2)
+            return memory
 
         # Score importance BEFORE adding to buffer
         importance = self._importance_scorer.score(

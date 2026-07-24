@@ -170,6 +170,8 @@ full_context = engine.build_context(
     "What should we watch tonight?",
     current_emotion=EmotionalState(0.5, 0.4, EmotionalTone.JOY),
     max_tokens=3000,
+    include_recent=True,  # unified, deduplicated recent conversation
+    recent_limit=8,       # bounded to at most 50 turns
 )
 
 # Clean up
@@ -481,7 +483,7 @@ world_of_memory/
 ├── examples/
 │   └── companion_demo.py            # Interactive demo
 ├── tests/
-│   └── test_engine.py               # Full test suite (124 tests)
+│   └── test_engine.py               # Full deterministic test suite
 ├── pyproject.toml                   # Packaging (pip install -e .)
 ├── requirements.txt                 # Zero required dependencies
 └── setup.py
@@ -521,17 +523,19 @@ config = CortexConfig(
 ## Installation
 
 ```bash
-# Editable install (development)
-pip install -e .
+# Editable install from the owner-maintained source tree
+uv pip install -e .
 
-# As a library dependency in another project:
-#   dependencies = ["cortex-memory>=0.4.0"]  in your pyproject.toml
+# Until Cortex 0.5 is published, consumers should install this repository by
+# explicit local path or owner Git URL. Do not resolve `cortex-memory` by name
+# from the public index; that name currently belongs to an unrelated project.
+uv pip install -e ../Cortex_Long-term-memory
 ```
 
 ## Running Tests
 
 ```bash
-python -m pytest tests/ -v        # 124 tests, zero network calls
+python -m unittest discover -s tests -v  # zero network calls
 ```
 
 ## Running the Demo

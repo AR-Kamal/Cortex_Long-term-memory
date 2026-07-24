@@ -30,10 +30,10 @@ from __future__ import annotations
 
 import time
 
-from ..types import Memory, MemoryType
 from ..protocols import Embedder, StorageBackend
+from ..types import Memory, MemoryType
+from ..utils.ambient import is_ambient_memory
 from ..utils.text import extract_keywords
-
 
 _IDENTITY_TAG = "__identity__"
 
@@ -127,7 +127,9 @@ class IdentityLayer:
             memory_type=MemoryType.SEMANTIC,
         )
         for mem, _score in results:
-            if mem.metadata.get("identity") and mem.metadata.get("trait_name") == trait_name:
+            if (not is_ambient_memory(mem)
+                    and mem.metadata.get("identity")
+                    and mem.metadata.get("trait_name") == trait_name):
                 return mem
         return None
 
@@ -139,7 +141,7 @@ class IdentityLayer:
         )
         traits = {}
         for mem, _score in results:
-            if mem.metadata.get("identity"):
+            if not is_ambient_memory(mem) and mem.metadata.get("identity"):
                 name = mem.metadata.get("trait_name", "")
                 value = mem.metadata.get("trait_value", "")
                 if name:
@@ -156,7 +158,8 @@ class IdentityLayer:
         )
         filtered = {}
         for mem, _score in results:
-            if (mem.metadata.get("identity")
+            if (not is_ambient_memory(mem)
+                    and mem.metadata.get("identity")
                     and mem.metadata.get("category") == category):
                 name = mem.metadata.get("trait_name", "")
                 value = mem.metadata.get("trait_value", "")
@@ -203,7 +206,8 @@ class IdentityLayer:
 
         scored = []
         for mem, _kw_score in results:
-            if mem.metadata.get("identity") and mem.embedding:
+            if (not is_ambient_memory(mem)
+                    and mem.metadata.get("identity") and mem.embedding):
                 sim = self.embedder.similarity(query_emb, mem.embedding)
                 if sim > 0.2:
                     scored.append((mem, sim))

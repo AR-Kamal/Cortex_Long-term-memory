@@ -23,14 +23,11 @@ Implementation:
 
 from __future__ import annotations
 
-import math
 import time
 from collections import Counter, defaultdict
 
-from ..types import Memory, MemoryType
 from ..protocols import StorageBackend
-from ..utils.text import extract_keywords
-
+from ..utils.ambient import is_ambient_memory
 
 _HABIT_TAG = "__habit__"
 
@@ -304,7 +301,7 @@ class HabitTracker:
 
         topic_hours: dict[str, dict[int, int]] = defaultdict(lambda: defaultdict(int))
         for mem, _score in results:
-            if not mem.metadata.get("mood_snapshot"):
+            if is_ambient_memory(mem) or not mem.metadata.get("mood_snapshot"):
                 continue
             topics = mem.metadata.get("topics", [])
             ts = mem.created_at

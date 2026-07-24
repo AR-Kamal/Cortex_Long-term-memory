@@ -15,6 +15,7 @@ import time
 import shutil
 import tempfile
 import unittest
+from unittest.mock import patch
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -23,6 +24,7 @@ from cortex import (
     Memory, MemoryType,
 )
 from cortex.embedding.builtin import BuiltinEmbedder
+from cortex.types import RetrievalResult
 from cortex.utils.text import (
     tokenize, tokenize_no_stop, extract_keywords, char_ngrams,
     text_similarity_quick, compress_text,
@@ -331,6 +333,40 @@ class TestProactiveMemory(unittest.TestCase):
         )
         self.assertIsInstance(suggestions, list)
 
+    def test_ambient_memories_never_surface_as_proactive_suggestions(self):
+        """Ambient quarantine applies to both proactive APIs."""
+        self.engine.start_session()
+        excited = EmotionalState(0.8, 0.8, EmotionalTone.JOY)
+        ambient = self.engine.store_message(
+            "user",
+            "[ambient] Private AURORA-PROMOTION announcement",
+            emotion=excited,
+        )
+        self.engine.store_message("user", "Addressed telescope follow-up")
+        self.engine.end_session()
+        assert ambient is not None
+
+        with patch.object(
+            self.engine._retriever,
+            "recall",
+            return_value=[
+                RetrievalResult(
+                    memory=ambient,
+                    relevance_score=1.0,
+                    final_score=1.0,
+                )
+            ],
+        ):
+            lateral = self.engine.suggest_memories("AURORA-PROMOTION", limit=3)
+        returning = self.engine.suggest_for_returning_user(
+            limit=5, min_absence_hours=0,
+        )
+
+        self.assertFalse(any(
+            "AURORA-PROMOTION" in item["memory"].content
+            for item in lateral + returning
+        ))
+
     def test_mood_gated_proactive_surfacing(self):
         """Sensitive and negative memories suppressed when mood is declining."""
         # Store a sensitive memory and a neutral one
@@ -523,6 +559,751 @@ class TestSmartContextBuilder(unittest.TestCase):
         context = self.engine.build_context("tell me everything", max_tokens=500)
         max_chars = 500 * 4
         self.assertLessEqual(len(context), max_chars + 100)  # Small margin for section headers
+
+    def test_build_context_prioritizes_query_relevance_over_profile_dump(self):
+        """A tight budget keeps the matching memory, not unrelated profile facts."""
+        self.engine.store_fact(
+            "User's dog Max loves playing fetch in the park",
+            category="pets",
+        )
+        for i in range(12):
+            self.engine.store_fact(
+                f"Unrelated profile detail number {i} about archived paperwork",
+                category=f"profile_{i}",
+            )
+
+        context = self.engine.build_context(
+            "What activity does my dog Max love?",
+            max_tokens=120,
+            include_proactive=False,
+        )
+
+        self.assertIn("playing fetch", context)
+
+    def test_build_context_can_include_bounded_recent_conversation(self):
+        """Recent addressed turns are selected inside Cortex's token budget."""
+        self.engine.start_session()
+        self.engine.store_message("user", "First, we discussed an old bicycle")
+        self.engine.store_message("assistant", "I remember the old bicycle")
+        self.engine.store_message("user", "Then we switched to the Mars rover")
+        self.engine.end_session()
+
+        context = self.engine.build_context(
+            "What were we just discussing?",
+            max_tokens=300,
+            include_proactive=False,
+            include_recent=True,
+            recent_limit=2,
+        )
+
+        marker = "[Recent conversation (most recent last):]"
+        self.assertIn(marker, context)
+        recent = context.split(marker, 1)[1].split("\n[", 1)[0]
+        self.assertNotIn("First, we discussed an old bicycle", recent)
+        self.assertIn("I remember the old bicycle", recent)
+        self.assertIn("Then we switched to the Mars rover", recent)
+        self.assertLess(
+            recent.index("I remember the old bicycle"),
+            recent.index("Then we switched to the Mars rover"),
+        )
+
+    def test_build_context_deduplicates_relevant_and_recent_turns(self):
+        """The same remembered turn consumes the context budget only once."""
+        self.engine.start_session()
+        self.engine.store_message("user", "We chose the codename copper falcon")
+        self.engine.store_message("assistant", "Copper falcon is memorable")
+        self.engine.store_message("user", "The copper falcon launch is Friday")
+        self.engine.end_session()
+
+        context = self.engine.build_context(
+            "When is the copper falcon launch?",
+            max_tokens=500,
+            include_proactive=False,
+            include_recent=True,
+            recent_limit=3,
+        )
+
+        self.assertEqual(context.count("The copper falcon launch is Friday"), 1)
+
+    def test_build_context_deduplicates_single_turn_summary_and_recent_role_line(self):
+        """Role prefixes do not defeat deduplication of short sessions."""
+        self.engine.start_session()
+        self.engine.store_message("user", "The indigo release ships on Tuesday")
+        self.engine.store_message("assistant", "Tuesday is the indigo release date")
+        self.engine.end_session()
+
+        context = self.engine.build_context(
+            "When does the indigo release ship?",
+            max_tokens=500,
+            include_proactive=False,
+            include_recent=True,
+            recent_limit=2,
+        )
+
+        self.assertEqual(context.count("The indigo release ships on Tuesday"), 1)
+
+    def test_build_context_deduplicates_profile_fact_and_retrieval_result(self):
+        """A semantic fact is not repeated in profile and relevant sections."""
+        fact = "User is allergic to pistachios"
+        self.engine.store_fact(fact, category="health")
+
+        context = self.engine.build_context(
+            "What food allergy do I have?",
+            max_tokens=500,
+            include_proactive=False,
+        )
+
+        self.assertEqual(context.count(fact), 1)
+
+    def test_build_context_deduplicates_proactive_suggestions_against_selected_memory(self):
+        """A suggestion cannot repeat a memory already supplied to the model."""
+        phrase = "The sapphire deployment is scheduled for Thursday"
+        self.engine.start_session()
+        self.engine.store_message("user", phrase)
+        self.engine.store_message("assistant", "Thursday is the deployment day")
+        self.engine.end_session()
+
+        context = self.engine.build_context(
+            "When is the sapphire deployment?",
+            max_tokens=500,
+            include_proactive=True,
+            include_recent=True,
+            recent_limit=2,
+        )
+
+        self.assertEqual(context.count(phrase), 1)
+
+    def test_build_context_finds_recent_turns_through_newer_non_episodic_memories(self):
+        """Semantic writes cannot crowd conversation turns out of recency lookup."""
+        self.engine.start_session()
+        self.engine.store_message("user", "The quartz project deadline is Monday")
+        self.engine.store_message("assistant", "Monday is coming up soon")
+        self.engine.end_session()
+        for i in range(20):
+            self.engine.store_fact(
+                f"Later semantic bookkeeping fact {i}",
+                category=f"bookkeeping_{i}",
+            )
+
+        context = self.engine.build_context(
+            "What were we just discussing?",
+            max_tokens=500,
+            include_proactive=False,
+            include_recent=True,
+            recent_limit=2,
+        )
+
+        self.assertIn("[Recent conversation", context)
+        self.assertIn("quartz project deadline", context)
+
+    def test_build_context_preserves_recent_turns_under_tight_budget(self):
+        """Newest conversation survives before lower-priority semantic context."""
+        self.engine.start_session()
+        self.engine.store_message("user", "The onyx incident review starts at noon")
+        self.engine.store_message("assistant", "Noon is reserved for the onyx review")
+        self.engine.end_session()
+        for i in range(20):
+            self.engine.store_fact(
+                f"Unrelated semantic record {i} about archived invoices",
+                category=f"archive_{i}",
+            )
+
+        context = self.engine.build_context(
+            "What were we just discussing?",
+            max_tokens=80,
+            include_proactive=False,
+            include_recent=True,
+            recent_limit=2,
+        )
+
+        self.assertIn("[Recent conversation", context)
+        self.assertIn("onyx incident review", context)
+
+    def test_build_context_recent_truncation_keeps_newest_turn(self):
+        """Truncating the recent section drops older turns before the newest."""
+        self.engine.start_session()
+        for i in range(6):
+            self.engine.store_message(
+                "user" if i % 2 == 0 else "assistant",
+                f"Conversation turn {i} contains enough filler words to consume budget",
+            )
+        self.engine.store_message("user", "Newest marker omega must survive")
+        self.engine.end_session()
+
+        context = self.engine.build_context(
+            "What were we just discussing?",
+            max_tokens=70,
+            include_proactive=False,
+            include_recent=True,
+            recent_limit=7,
+        )
+
+        self.assertIn("Newest marker omega must survive", context)
+
+    def test_build_context_oversized_newest_turn_keeps_role_and_leading_text(self):
+        """Single-turn truncation preserves attribution and the useful prefix."""
+        self.engine.start_session()
+        self.engine.store_message(
+            "user",
+            "LEADING-ANCHOR " + ("filler " * 200),
+        )
+        self.engine.end_session()
+
+        context = self.engine.build_context(
+            "What was just said?",
+            max_tokens=35,
+            include_proactive=False,
+            include_recent=True,
+            recent_limit=1,
+        )
+
+        self.assertIn("user: LEADING-ANCHOR", context)
+        self.assertLessEqual(len(context), 35 * 4)
+
+    def test_build_context_bounds_recent_memory_scan(self):
+        """Caller-controlled limits cannot trigger an unbounded storage scan."""
+        with patch.object(self.engine, "recall_time_window", return_value=[]) as recall:
+            self.engine.build_context(
+                "What were we discussing?",
+                max_tokens=500,
+                include_proactive=False,
+                include_recent=True,
+                recent_limit=10_000,
+            )
+
+        self.assertLessEqual(recall.call_args.kwargs["limit"], 200)
+
+    def test_build_context_excludes_ambient_turns_from_recent_conversation(self):
+        """Overheard speech is stored but never surfaced as addressed recency."""
+        self.engine.start_session()
+        self.engine.store_message("user", "Let's discuss the telescope design")
+        self.engine.store_message("user", "[ambient] My private salary is changing")
+        self.engine.store_message("assistant", "The telescope mirror is the key part")
+        self.engine.end_session()
+
+        context = self.engine.build_context(
+            "What were we discussing?",
+            max_tokens=400,
+            include_proactive=False,
+            include_recent=True,
+            recent_limit=4,
+        )
+
+        marker = "[Recent conversation (most recent last):]"
+        recent = context.split(marker, 1)[1].split("\n[", 1)[0]
+        self.assertNotIn("[ambient]", context)
+        self.assertNotIn("private salary", context)
+        self.assertIn("telescope", recent.lower())
+
+    def test_build_context_excludes_metadata_only_ambient_memory(self):
+        """Structural provenance is sufficient even without a text marker."""
+        self.engine.start_session()
+        ambient = self.engine.store_message(
+            "user",
+            "Private METADATA-AMBIENT salary",
+            metadata={"ambient": True},
+        )
+        self.engine.end_session()
+        assert ambient is not None
+
+        with patch.object(
+            self.engine._retriever,
+            "recall",
+            return_value=[RetrievalResult(memory=ambient, final_score=1.0)],
+        ):
+            context = self.engine.build_context(
+                "What was said about salary?",
+                max_tokens=500,
+                include_proactive=False,
+                include_recent=True,
+            )
+
+        self.assertNotIn("METADATA-AMBIENT", context)
+
+    def test_build_context_rejects_midline_ambient_marker(self):
+        """Lossy legacy compression cannot hide an ambient marker mid-line."""
+        contaminated = Memory(
+            content=(
+                "user: Addressed telescope user: [ambient] "
+                "Confidential MIDLINE-AMBIENT salary"
+            ),
+            summary=(
+                "user: Addressed telescope user: [ambient] "
+                "Confidential MIDLINE-AMBIENT salary"
+            ),
+            memory_type=MemoryType.EPISODIC,
+            user_id=self.config.user_id,
+        )
+        with patch.object(
+            self.engine._retriever,
+            "recall",
+            return_value=[RetrievalResult(memory=contaminated, final_score=1.0)],
+        ), patch.object(
+            self.engine,
+            "recall_time_window",
+            return_value=[contaminated],
+        ):
+            context = self.engine.build_context(
+                "What was said about salary?",
+                max_tokens=500,
+                include_proactive=False,
+                include_recent=True,
+            )
+
+        self.assertNotIn("MIDLINE-AMBIENT", context)
+
+    def test_structural_ambient_profile_identity_and_mood_never_render(self):
+        """Provenance survives semantic, identity, and mood output boundaries."""
+        now = time.time()
+        records = [
+            Memory(
+                content="PRIVATE-PROFILE-METADATA",
+                memory_type=MemoryType.SEMANTIC,
+                user_id=self.config.user_id,
+                metadata={"ambient": True, "category": "private"},
+            ),
+            Memory(
+                content="PRIVATE-PROFILE-TAG",
+                memory_type=MemoryType.SEMANTIC,
+                user_id=self.config.user_id,
+                tags={"__ambient__"},
+                metadata={"category": "private"},
+            ),
+            Memory(
+                content="identity: PRIVATE-IDENTITY",
+                memory_type=MemoryType.SEMANTIC,
+                user_id=self.config.user_id,
+                tags={"__identity__"},
+                metadata={
+                    "ambient": True,
+                    "identity": True,
+                    "trait_name": "private_trait",
+                    "trait_value": "PRIVATE-IDENTITY",
+                },
+            ),
+        ]
+        for record in records:
+            self.engine._storage.store_memory(record, keywords=list(record.tags))
+        for index, valence in enumerate((-0.8, 0.8)):
+            snapshot = Memory(
+                content=f"PRIVATE-MOOD-{index}",
+                memory_type=MemoryType.SEMANTIC,
+                user_id=self.config.user_id,
+                created_at=now + index,
+                tags={"__mood_snapshot__", "__ambient__"},
+                metadata={
+                    "ambient": True,
+                    "mood_snapshot": True,
+                    "avg_valence": valence,
+                    "avg_arousal": 0.5,
+                    "dominant_tone": "joy",
+                },
+            )
+            self.engine._storage.store_memory(
+                snapshot, keywords=["__mood_snapshot__"],
+            )
+
+        context = self.engine.build_context(
+            "What do you know?", max_tokens=600, include_proactive=False,
+        )
+        profile = self.engine.get_user_profile()
+        identity = self.engine.get_identity_context()
+        trend = self.engine.get_mood_trend(days=30)
+
+        for marker in ("PRIVATE-PROFILE", "PRIVATE-IDENTITY", "PRIVATE-MOOD"):
+            self.assertNotIn(marker, context)
+            self.assertNotIn(marker, str(profile))
+            self.assertNotIn(marker, identity)
+        self.assertEqual(trend["trend"], "insufficient_data")
+
+    def test_midline_ambient_ingestion_cannot_create_derived_memories(self):
+        """A transformed marker anywhere in text quarantines every derivation."""
+        self.engine.start_session()
+        emotion = EmotionalState(0.9, 0.9, EmotionalTone.JOY)
+        stored = self.engine.store_message(
+            "user",
+            "Addressed prefix [ambient] MIDLINE-DERIVATION-SECRET tomorrow with Alice",
+            emotion=emotion,
+        )
+        assert stored is not None
+
+        emotional = self.engine._storage.get_memories_by_type(
+            MemoryType.EMOTIONAL, user_id=self.config.user_id, limit=100,
+        )
+        semantic = self.engine._storage.get_memories_by_type(
+            MemoryType.SEMANTIC, user_id=self.config.user_id, limit=100,
+        )
+        self.assertTrue(stored.metadata.get("ambient"))
+        self.assertIn("__ambient__", stored.tags)
+        self.assertFalse(any("MIDLINE-DERIVATION" in m.content for m in emotional))
+        self.assertFalse(any("MIDLINE-DERIVATION" in m.content for m in semantic))
+
+    def test_public_retrieval_apis_filter_ambient_memories(self):
+        """Ambient records stay available internally but never cross public reads."""
+        self.engine.start_session()
+        ambient = self.engine.store_message(
+            "user", "PUBLIC-API-SECRET", metadata={"ambient": True},
+        )
+        assert ambient is not None
+        session_id = ambient.session_id
+
+        with patch.object(
+            self.engine._retriever,
+            "recall",
+            return_value=[RetrievalResult(memory=ambient, final_score=1.0)],
+        ):
+            self.assertEqual(self.engine.recall("secret"), [])
+            self.assertNotIn("PUBLIC-API-SECRET", self.engine.recall_context("secret"))
+
+        self.assertFalse(any(
+            "PUBLIC-API-SECRET" in m.content
+            for m in self.engine.recall_time_window(limit=20)
+        ))
+        self.assertFalse(any(
+            "PUBLIC-API-SECRET" in m.content
+            for m in self.engine.recall_session(session_id)
+        ))
+        self.assertFalse(any(
+            "PUBLIC-API-SECRET" in m.content
+            for m in self.engine.search_by_tags(["__ambient__"])
+        ))
+
+    def test_recent_limit_prefers_newer_single_turn_over_older_multiline_memory(self):
+        """Memory shape never outranks actual creation time."""
+        old = Memory(
+            content="user: OLD-A\nassistant: OLD-B",
+            memory_type=MemoryType.EPISODIC,
+            user_id=self.config.user_id,
+            session_id="mixed-session",
+            created_at=100.0,
+        )
+        newest = Memory(
+            content="user: NEWEST-MUST-WIN",
+            memory_type=MemoryType.EPISODIC,
+            user_id=self.config.user_id,
+            session_id="mixed-session",
+            created_at=200.0,
+        )
+        with patch.object(
+            self.engine,
+            "recall_time_window",
+            return_value=[old, newest],
+        ):
+            context = self.engine.build_context(
+                "What was just said?",
+                max_tokens=200,
+                include_proactive=False,
+                include_recent=True,
+                recent_limit=1,
+            )
+        self.assertIn("NEWEST-MUST-WIN", context)
+        self.assertNotIn("OLD-B", context)
+
+    def test_build_context_deduplicates_calendar_and_retrieval_sections(self):
+        """The same fact renders once even when selected by two subsystems."""
+        marker = "CALENDAR-DUPLICATE-MARKER"
+        memory = Memory(
+            content=marker,
+            memory_type=MemoryType.SEMANTIC,
+            user_id=self.config.user_id,
+        )
+        with patch.object(
+            self.engine._retriever,
+            "recall",
+            return_value=[RetrievalResult(memory=memory, final_score=1.0)],
+        ), patch.object(
+            self.engine._calendar,
+            "_fetch_calendar_memories",
+            return_value=[],
+        ), patch.object(
+            self.engine._calendar,
+            "get_upcoming_events",
+            return_value=[{
+                "is_today": True,
+                "description": marker,
+                "days_until": 0,
+            }],
+        ), patch.object(
+            self.engine._calendar,
+            "check_first_anniversary",
+            return_value=None,
+        ), patch.object(
+            self.engine._calendar,
+            "is_recurring_day",
+            return_value=[],
+        ):
+            context = self.engine.build_context(
+                "calendar", max_tokens=500, include_proactive=False,
+            )
+        self.assertEqual(context.count(marker), 1)
+
+    def test_build_context_excludes_ambient_content_from_mixed_summary(self):
+        """Compression cannot merge an ambient secret into an addressed line."""
+        self.engine.start_session()
+        self.engine.store_message("user", "We are calibrating the telescope tonight")
+        self.engine.store_message(
+            "user", "[ambient] Confidential NEBULA-SECRET salary discussion",
+        )
+        self.engine.store_message("assistant", "The telescope calibration is ready")
+        self.engine.end_session()
+
+        mixed = next(
+            memory for memory in self.engine._storage.search_by_time_window(
+                user_id=self.config.user_id, limit=10,
+            )
+            if "NEBULA-SECRET" in memory.content
+        )
+        mixed.summary = (
+            "user: Telescope calibration user: [ambient] "
+            "Confidential NEBULA-SECRET salary discussion"
+        )
+        with patch.object(
+            self.engine._retriever,
+            "recall",
+            return_value=[RetrievalResult(memory=mixed, final_score=1.0)],
+        ):
+            context = self.engine.build_context(
+                "What was said about NEBULA-SECRET?",
+                max_tokens=500,
+                include_proactive=False,
+                include_recent=True,
+            )
+
+        self.assertNotIn("NEBULA-SECRET", context)
+        self.assertIn("telescope", context.lower())
+
+    def test_legacy_ambient_relationship_is_filtered_at_output_boundary(self):
+        """Detectable pre-0.5 relationship contamination never renders."""
+        legacy = Memory(
+            content="User's sister: Nina\n  - [ambient] Private sister detail",
+            summary="User's sister: Nina",
+            memory_type=MemoryType.SEMANTIC,
+            user_id=self.config.user_id,
+            tags={"__relationship__", "nina", "sister"},
+            metadata={
+                "relationship_entry": True,
+                "person_name": "Nina",
+                "relationship": "sister",
+                "rel_category": "family",
+                "person_facts": ["[ambient] Private sister detail"],
+            },
+        )
+        self.engine._storage.store_memory(
+            legacy,
+            keywords=["__relationship__", "nina", "sister"],
+        )
+
+        context = self.engine.build_context(
+            "How is Nina?",
+            max_tokens=500,
+            include_proactive=False,
+            include_recent=False,
+        )
+
+        self.assertNotIn("Nina", context)
+        self.assertEqual(self.engine.get_all_people(), [])
+
+    def test_legacy_ambient_calendar_is_filtered_at_output_boundary(self):
+        """Detectable pre-0.5 calendar contamination never renders."""
+        legacy = Memory(
+            content="[ambient] Private recurring appointment",
+            summary="Private recurring appointment",
+            memory_type=MemoryType.SEMANTIC,
+            user_id=self.config.user_id,
+            tags={"__calendar_event__", "recurring_weekly"},
+            metadata={
+                "calendar_event": True,
+                "event_type": "recurring_weekly",
+                "event_description": "Private recurring appointment",
+                "weekday": time.strftime("%A").lower(),
+            },
+        )
+        self.engine._storage.store_memory(
+            legacy,
+            keywords=["__calendar_event__", "recurring_weekly"],
+        )
+
+        self.assertEqual(
+            self.engine._calendar._fetch_calendar_memories(self.config.user_id),
+            [],
+        )
+        context = self.engine.build_context(
+            "What is on today?",
+            max_tokens=500,
+            include_proactive=False,
+            include_recent=False,
+        )
+        self.assertNotIn("Private recurring appointment", context)
+
+    def test_build_context_excludes_ambient_proactive_suggestion(self):
+        """Proactive formatting cannot reintroduce an ambient memory."""
+        self.engine.start_session()
+        self.engine.store_message("user", "[ambient] Private ORCHID-SALARY memo")
+        self.engine.end_session()
+        ambient = next(
+            memory for memory in self.engine._storage.search_by_time_window(
+                user_id=self.config.user_id, limit=10,
+            )
+            if "ORCHID-SALARY" in memory.content
+        )
+        suggestion = {
+            "memory": ambient,
+            "reason": "topic connection",
+            "relevance": 0.4,
+            "score": 0.4,
+        }
+
+        with patch.object(self.engine._proactive, "suggest", return_value=[suggestion]):
+            context = self.engine.build_context(
+                "What should we discuss?",
+                max_tokens=500,
+                include_proactive=True,
+            )
+
+        self.assertNotIn("ORCHID-SALARY", context)
+
+    def test_store_message_quarantines_ambient_turn_structurally(self):
+        """New ambient observations never enter addressed consolidation."""
+        self.engine.start_session()
+        ambient = self.engine.store_message(
+            "user", "[ambient] Private structural quarantine marker",
+        )
+        self.engine.store_message("user", "Addressed telescope question")
+        self.engine.end_session()
+
+        self.assertIsNotNone(ambient)
+        self.assertTrue(ambient.metadata.get("ambient"))
+        self.assertTrue(ambient.metadata.get("quarantined"))
+        addressed = [
+            memory for memory in self.engine.recall_time_window(limit=10)
+            if "Addressed telescope question" in memory.content
+        ]
+        self.assertTrue(addressed)
+        self.assertNotIn("structural quarantine marker", addressed[0].content)
+
+    def test_ambient_quarantine_skips_emotional_marker(self):
+        """Ambient emotion cannot create a separately retrievable secret marker."""
+        self.engine.start_session()
+        excited = EmotionalState(0.8, 0.8, EmotionalTone.JOY)
+        self.engine.store_message(
+            "user",
+            "[ambient] Confidential VIOLET-BONUS announcement",
+            emotion=excited,
+        )
+        self.engine.end_session()
+
+        emotional = self.engine._storage.get_memories_by_type(
+            MemoryType.EMOTIONAL,
+            user_id=self.config.user_id,
+            limit=100,
+        )
+        self.assertFalse(any(
+            "VIOLET-BONUS" in memory.content for memory in emotional
+        ))
+
+    def test_consolidation_excludes_ambient_quarantine(self):
+        """Ambient observations cannot become semantic/profile facts later."""
+        self.engine.start_session()
+        for i in range(3):
+            self.engine.store_message(
+                "user",
+                f"[ambient] Confidential QUARTZ-SALARY discussion {i}",
+            )
+        self.engine.end_session()
+
+        stats = self.engine.consolidate()
+        semantic = self.engine._storage.get_memories_by_type(
+            MemoryType.SEMANTIC,
+            user_id=self.config.user_id,
+            limit=100,
+        )
+
+        self.assertEqual(stats["episodes_processed"], 0)
+        self.assertFalse(any(
+            "QUARTZ-SALARY" in memory.content for memory in semantic
+        ))
+
+    def test_build_context_exact_token_character_budget(self):
+        """Rendered separators and truncation remain inside the stated budget."""
+        for i in range(20):
+            self.engine.store_fact(
+                f"Long profile fact {i} with enough text to force truncation",
+                category=f"budget_{i}",
+            )
+
+        max_tokens = 70
+        context = self.engine.build_context(
+            "Tell me what you remember",
+            max_tokens=max_tokens,
+            include_proactive=False,
+        )
+
+        self.assertLessEqual(len(context), max_tokens * 4)
+
+    def test_build_context_tiny_budget_returns_nothing(self):
+        """A header alone cannot exceed zero- or tiny-token budgets."""
+        for max_tokens in (0, 1, 4):
+            with self.subTest(max_tokens=max_tokens):
+                context = self.engine.build_context(
+                    "Tell me what you remember",
+                    max_tokens=max_tokens,
+                    include_proactive=False,
+                )
+                self.assertLessEqual(len(context), max_tokens * 4)
+
+    def test_recall_time_window_keeps_legacy_backend_compatible(self):
+        """No filter means no new keyword is sent to an old backend."""
+        original = self.engine._storage.search_by_time_window
+
+        def legacy_search(
+            user_id="default", start_time=None, end_time=None,
+            limit=50, include_archived=False,
+        ):
+            return original(
+                user_id=user_id,
+                start_time=start_time,
+                end_time=end_time,
+                limit=limit,
+                include_archived=include_archived,
+            )
+
+        with patch.object(
+            self.engine._storage, "search_by_time_window", side_effect=legacy_search,
+        ):
+            memories = self.engine.recall_time_window(limit=5)
+
+        self.assertIsInstance(memories, list)
+
+    def test_recall_time_window_filters_with_legacy_backend(self):
+        """Filtered calls fall back to a bounded local filter for old backends."""
+        self.engine.start_session()
+        self.engine.store_message("user", "Legacy episodic compatibility marker")
+        self.engine.end_session()
+        original = self.engine._storage.search_by_time_window
+
+        def legacy_search(
+            user_id="default", start_time=None, end_time=None,
+            limit=50, include_archived=False,
+        ):
+            return original(
+                user_id=user_id,
+                start_time=start_time,
+                end_time=end_time,
+                limit=limit,
+                include_archived=include_archived,
+            )
+
+        with patch.object(
+            self.engine._storage, "search_by_time_window", side_effect=legacy_search,
+        ):
+            memories = self.engine.recall_time_window(
+                limit=5, memory_type=MemoryType.EPISODIC,
+            )
+
+        self.assertTrue(memories)
+        self.assertTrue(all(
+            memory.memory_type == MemoryType.EPISODIC for memory in memories
+        ))
 
     def test_build_context_includes_people(self):
         """Context includes info about mentioned people."""
@@ -3046,6 +3827,7 @@ class TestAsyncEngineParameterPropagation(unittest.TestCase):
     def test_async_create_propagates_params(self):
         """AsyncCortexEngine.create() passes ner= and emotion_detector=."""
         import asyncio
+
         from cortex.async_engine import AsyncCortexEngine
         from cortex.nlp.emotion import BuiltinEmotionDetector
 
@@ -3071,6 +3853,7 @@ class TestAsyncEngineParameterPropagation(unittest.TestCase):
     def test_async_emotion_auto_detect_works(self):
         """Emotion auto-detection functions through the async wrapper."""
         import asyncio
+
         from cortex.async_engine import AsyncCortexEngine
         from cortex.config import EmotionConfig
 
@@ -3083,6 +3866,50 @@ class TestAsyncEngineParameterPropagation(unittest.TestCase):
             engine = await AsyncCortexEngine.create(config)
             self.assertIsNotNone(engine._engine._emotion_detector)
             await engine.store_message("user", "I'm so happy today!")
+            await engine.close()
+
+        asyncio.run(_run())
+
+    def test_async_context_and_time_window_parameters_propagate(self):
+        """New context and type-filter parameters reach the sync engine exactly."""
+        import asyncio
+
+        from cortex.async_engine import AsyncCortexEngine
+
+        config = CortexConfig(data_dir=self.tmpdir, user_id="async_context_params")
+        engine = AsyncCortexEngine(config)
+
+        async def _run():
+            with patch.object(
+                engine._engine,
+                "build_context",
+                return_value="context",
+            ) as build:
+                result = await engine.build_context(
+                    "query",
+                    max_tokens=321,
+                    include_proactive=False,
+                    include_recent=True,
+                    recent_limit=7,
+                )
+                self.assertEqual(result, "context")
+                build.assert_called_once_with("query", None, 321, False, True, 7)
+
+            with patch.object(
+                engine._engine,
+                "recall_time_window",
+                return_value=[],
+            ) as recall:
+                await engine.recall_time_window(
+                    start_time=10.0,
+                    end_time=20.0,
+                    limit=9,
+                    memory_type=MemoryType.EPISODIC,
+                )
+                recall.assert_called_once_with(
+                    10.0, 20.0, 9, MemoryType.EPISODIC,
+                )
+
             await engine.close()
 
         asyncio.run(_run())
